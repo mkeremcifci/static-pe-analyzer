@@ -9,6 +9,8 @@ description = "Windows PE (EXE/DLL) dosyalarını çalıştırmadan analiz eden 
 requires-python = ">=3.11"
 dependencies = [
     "pefile==2024.8.26",
+    "flare-capa==10.0.0",
+    "yara-python==4.5.4",
 ]
 
 [project.scripts]

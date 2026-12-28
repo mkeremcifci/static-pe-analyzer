@@ -1,2 +1,4 @@
 pefile==2024.8.26
+flare-capa==10.0.0
+yara-python==4.5.4
 pytest==9.2.0

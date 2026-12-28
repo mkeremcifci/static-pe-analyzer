@@ -10,14 +10,19 @@ from typing import Any
 
 import pefile
 
+from core.capa_runner import run_capa_analysis
 from core.config import (
     MAX_ASCII_STRINGS,
+    MAX_CAPA_ADDRESSES_PER_MATCH,
     MAX_FILE_SIZE_BYTES,
     MAX_STRING_LENGTH,
     MAX_UTF16_STRINGS,
     MIN_STRING_LENGTH,
+    PACKING_ENTROPY_THRESHOLD,
+    PACKING_MIN_IMPORT_COUNT,
     SCHEMA_VERSION,
 )
+from core.yara_runner import run_yara_analysis
 
 # Derlenmiş regex desenleri (ASCII ve UTF-16LE için aynı karakter kümesi)
 _ASCII_STRING_RE = re.compile(rb"[\x20-\x7e]{" + str(MIN_STRING_LENGTH).encode() + rb",}")
@@ -60,6 +65,7 @@ def _empty_limits() -> dict[str, Any]:
     return {
         "max_file_size_bytes": MAX_FILE_SIZE_BYTES,
         "max_string_length": MAX_STRING_LENGTH,
+        "max_capa_addresses_per_match": MAX_CAPA_ADDRESSES_PER_MATCH,
         "ascii_strings": {"total": 0, "shown": 0, "truncated": False},
         "utf16_strings": {"total": 0, "shown": 0, "truncated": False},
         "sections": {"total": 0, "shown": 0},
@@ -69,6 +75,16 @@ def _empty_limits() -> dict[str, Any]:
         "ips": {"total": 0, "shown": 0},
         "registry_paths": {"total": 0, "shown": 0},
         "file_paths": {"total": 0, "shown": 0},
+        "capabilities": {"total": 0, "shown": 0},
+        "yara_matches": {"total": 0, "shown": 0},
+    }
+
+
+def _empty_tools() -> dict[str, Any]:
+    """Hata durumları için varsayılan tools sözlüğü döndürür."""
+    return {
+        "capa": {"status": "skipped", "rules_version": None, "duration_seconds": 0.0},
+        "yara": {"status": "skipped", "rules_version": None, "duration_seconds": 0.0},
     }
 
 
@@ -105,6 +121,9 @@ def _build_error_result(
             "registry_paths": [],
             "file_paths": [],
         },
+        "capabilities": [],
+        "yara_matches": [],
+        "tools": _empty_tools(),
         "limits": _empty_limits(),
         "warnings": warnings,
     }
@@ -347,7 +366,40 @@ def _extract_strings_and_iocs(
     return strings_dict, string_limits, (ascii_truncated or utf16_truncated)
 
 
-def analyze_pe_file(file_path: str | Path) -> dict[str, Any]:
+def _evaluate_packing_suspicion(
+    sections: list[dict[str, Any]],
+    total_import_funcs: int,
+    is_dotnet: bool,
+) -> dict[str, Any]:
+    """Çalıştırılabilir bölümlerde yüksek entropi ve düşük import sayısına göre paketlenme şüphesini değerlendirir."""
+    reasons: list[str] = []
+    for sec in sections:
+        if "X" in sec.get("permissions", []) and sec.get("entropy", 0.0) >= PACKING_ENTROPY_THRESHOLD:
+            reasons.append(
+                f"Çalıştırılabilir '{sec['name']}' bölümünde yüksek entropi tespit edildi "
+                f"({sec['entropy']:.4f} >= {PACKING_ENTROPY_THRESHOLD})."
+            )
+
+    if not is_dotnet and total_import_funcs <= PACKING_MIN_IMPORT_COUNT:
+        reasons.append(
+            f"Çok az import fonksiyonu bulundu ({total_import_funcs} <= {PACKING_MIN_IMPORT_COUNT})."
+        )
+
+    return {
+        "suspected": bool(reasons),
+        "reasons": reasons,
+    }
+
+
+def analyze_pe_file(
+    file_path: str | Path,
+    *,
+    capa_rules_dir: str | Path | None = None,
+    capa_sigs_dir: str | Path | None = None,
+    yara_rules_dir: str | Path | None = None,
+    capa_timeout: float | None = None,
+    yara_timeout: float | None = None,
+) -> dict[str, Any]:
     """Verilen Windows PE dosyasını çalıştırmadan analiz eder ve JSON uyumlu sözlük döndürür."""
     path = Path(file_path)
     file_name = path.name or str(path)
@@ -459,15 +511,41 @@ def analyze_pe_file(file_path: str | Path) -> dict[str, Any]:
         raw_bytes, warnings
     )
 
-    status = "partial" if (is_dotnet or strings_clipped) else "ok"
+    packing_suspicion = _evaluate_packing_suspicion(sections, total_import_funcs, is_dotnet)
+    if packing_suspicion["suspected"]:
+        warnings.append(
+            "Paketlenme şüphesi tespit edildi: " + " ".join(packing_suspicion["reasons"])
+        )
+
+    capabilities, capa_tool, capa_warnings = run_capa_analysis(
+        path,
+        rules_dir=Path(capa_rules_dir) if capa_rules_dir is not None else None,
+        sigs_dir=Path(capa_sigs_dir) if capa_sigs_dir is not None else None,
+        timeout_seconds=capa_timeout,
+    )
+    warnings.extend(capa_warnings)
+
+    yara_matches, yara_tool, yara_warnings = run_yara_analysis(
+        path,
+        file_type=file_type,
+        rules_dir=Path(yara_rules_dir) if yara_rules_dir is not None else None,
+        timeout_seconds=yara_timeout,
+    )
+    warnings.extend(yara_warnings)
+
+    tools_incomplete = capa_tool["status"] != "ok" or yara_tool["status"] != "ok"
+    status = "partial" if (is_dotnet or strings_clipped or tools_incomplete) else "ok"
 
     limits = {
         "max_file_size_bytes": MAX_FILE_SIZE_BYTES,
         "max_string_length": MAX_STRING_LENGTH,
+        "max_capa_addresses_per_match": MAX_CAPA_ADDRESSES_PER_MATCH,
         **string_limits,
         "sections": {"total": len(sections), "shown": len(sections)},
         "imports": {"total": total_import_funcs, "shown": total_import_funcs},
         "exports": {"total": len(exports), "shown": len(exports)},
+        "capabilities": {"total": len(capabilities), "shown": len(capabilities)},
+        "yara_matches": {"total": len(yara_matches), "shown": len(yara_matches)},
     }
 
     return {
@@ -490,11 +568,18 @@ def analyze_pe_file(file_path: str | Path) -> dict[str, Any]:
             "signature_note": signature_note,
             "is_dotnet": is_dotnet,
             "analysis_scope": analysis_scope,
+            "packing_suspicion": packing_suspicion,
         },
         "sections": sections,
         "imports": imports,
         "exports": exports,
         "strings": strings_dict,
+        "capabilities": capabilities,
+        "yara_matches": yara_matches,
+        "tools": {
+            "capa": capa_tool,
+            "yara": yara_tool,
+        },
         "limits": limits,
         "warnings": warnings,
     }

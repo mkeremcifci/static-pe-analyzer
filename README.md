@@ -11,27 +11,63 @@ pip install -r requirements.txt
 pip install .
 ```
 
+## Kuralları ve FLIRT İmzalarını İndirme
+
+`rules/` klasörü `.gitignore` içinde yer alır ve depoya dahil edilmez.
+
+### 1. `capa` Kuralları ve FLIRT İmzaları
+`flare-capa==10.0.0` ile uyumlu resmi `capa-rules` (`v9.4.0` — mevcut son yayın etiketi) ve `mandiant/capa` (`v10.0.0`) içindeki FLIRT imzalarını (`sigs/`) indirin:
+
+```bash
+mkdir -p rules
+git clone --depth 1 --branch v9.4.0 https://github.com/mandiant/capa-rules.git rules/capa
+echo "v9.4.0" > rules/capa/.rules_version
+
+git clone --depth 1 --filter=blob:none --sparse --branch v10.0.0 https://github.com/mandiant/capa.git rules/_capa_repo
+git -C rules/_capa_repo sparse-checkout set sigs
+mv rules/_capa_repo/sigs rules/sigs
+rm -rf rules/_capa_repo
+```
+
+### 2. YARA Kuralları (`Neo23x0/signature-base`)
+Resmi kaynak: [`Neo23x0/signature-base`](https://github.com/Neo23x0/signature-base)  
+Sabitlenen commit: `1e703c529e2cad86c564aed3b973f7b5ffcdcc32`  
+Lisans: **Detection Rule License (DRL) 1.1** (kuralların ticari olmayan/izinli kullanım ve paylaşım koşulları için `rules/yara/LICENSE` dosyasına bakın).
+
+```bash
+git clone --filter=blob:none --sparse https://github.com/Neo23x0/signature-base.git rules/_yara_repo
+git -C rules/_yara_repo checkout 1e703c529e2cad86c564aed3b973f7b5ffcdcc32
+git -C rules/_yara_repo sparse-checkout set yara
+mkdir -p rules/yara
+cp -R rules/_yara_repo/yara/* rules/yara/
+cp rules/_yara_repo/LICENSE rules/yara/LICENSE
+echo "1e703c529e2cad86c564aed3b973f7b5ffcdcc32" > rules/yara/.rules_version
+rm -rf rules/_yara_repo
+```
+
 ## Kullanım
 
 Komut satırından doğrudan `analyze` komutuyla veya modül olarak çalıştırabilirsiniz:
 
 ```bash
 analyze path/to/file.exe
-```
-
-veya:
-
-```bash
-python -m core.cli analyze path/to/file.exe
-```
-
-Çıktıyı bir dosyaya kaydetmek için `-o` / `--output` parametresi kullanılabilir:
-
-```bash
 analyze path/to/file.exe -o rapor.json
 ```
 
+Kural klasörleri ve zaman aşımları komut satırından veya ortam değişkenleriyle (`CAPA_RULES_DIR`, `CAPA_SIGS_DIR`, `YARA_RULES_DIR`) ayarlanabilir:
+
+```bash
+python -m core.cli analyze path/to/file.exe \
+  --capa-rules rules/capa \
+  --capa-sigs rules/sigs \
+  --yara-rules rules/yara \
+  --capa-timeout 300 \
+  --yara-timeout 60
+```
+
 ## Testleri Çalıştırma
+
+Testler çevrimdışıdır; internete ve `samples/` klasörüne bağımlı değildir:
 
 ```bash
 .venv/bin/pytest -v
@@ -39,7 +75,7 @@ analyze path/to/file.exe -o rapor.json
 
 ## Proje Yapısı
 
-- `core/`: PE analiz motoru, sınır ayarları (`config.py`) ve CLI (`cli.py`)
+- `core/`: PE analiz motoru (`pe_analyzer.py`), `capa`/`YARA` çalıştırıcıları (`capa_runner.py`, `yara_runner.py`), sınır ayarları (`config.py`) ve CLI (`cli.py`)
 - `ui/`: İlerideki PySide6 masaüstü arayüzü için ayrılmış paket
 - `docs/schema.md`: Üretilen JSON çıktısının resmi şeması
-- `tests/`: Otomatik birim ve CLI testleri
+- `tests/`: Otomatik birim, CLI ve izolasyon testleri

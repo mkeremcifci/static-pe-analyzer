@@ -1,4 +1,4 @@
-# PE Analiz Çıktısı JSON Şeması (`schema_version: "1.0.0"`)
+# PE Analiz Çıktısı JSON Şeması (`schema_version: "1.1.0"`)
 
 Bu belge, `core.pe_analyzer` ve `analyze <dosya>` komut satırı aracının ürettiği JSON çıktısının resmi şemasını tanımlar.
 
@@ -6,21 +6,24 @@ Bu belge, `core.pe_analyzer` ve `analyze <dosya>` komut satırı aracının üre
 
 | Alan | Tür | Açıklama |
 | :--- | :--- | :--- |
-| `schema_version` | `string` | Şema sürümü (`"1.0.0"`). |
+| `schema_version` | `string` | Şema sürümü (`"1.1.0"`). |
 | `status` | `string` | `"ok"` \| `"partial"` \| `"error"` (Aşağıdaki kurallara göre atanır). |
 | `error` | `object \| null` | Hata durumunda `{"code": string, "message": string}`, aksi halde `null`. |
 | `file` | `object` | Dosya kimlik ve özet bilgileri. |
-| `pe` | `object \| null` | PE başlık bilgileri. Dosya PE değilse veya bozuksa `null`. |
+| `pe` | `object \| null` | PE başlık bilgileri ve paketlenme şüphesi. Dosya PE değilse veya bozuksa `null`. |
 | `sections` | `array<object>` | PE bölümleri (`SEC-001` vb.). |
 | `imports` | `array<object>` | Normal ve gecikmeli (delay) import edilen DLL'ler ve fonksiyonlar (`IMP-001` vb.). |
 | `exports` | `array<object>` | Export edilen semboller (`EXP-001` vb.). |
 | `strings` | `object` | Çıkarılan ASCII/UTF-16 string'ler (`STR-001` vb.) ve IOC listeleri (`IOC-001` vb.). |
+| `capabilities` | `array<object>` | `capa` tarafından tespit edilen yetenekler (`CAPA-001` vb.). |
+| `yara_matches` | `array<object>` | YARA kurallarıyla eşleşen bulgular (`YARA-001` vb.). |
+| `tools` | `object` | `capa` ve `yara` araçlarının çalışma durumu, kural sürümü ve süresi. |
 | `limits` | `object` | Uygulanan sınırlar ve her liste için toplam/gösterilen sayılar. |
 | `warnings` | `array<string>` | Analiz sırasındaki Türkçe uyarılar. |
 
 ### `status` Değer Kuralları
-- `"ok"`: PE analizi eksiksiz tamamlandı, `.NET` sınırlaması veya string liste kırpılması yok.
-- `"partial"`: Analiz tamamlandı ancak kapsam sınırlı (`.NET` CLR dosyası tespit edildiğinde `analysis_scope = "limited"`) **veya** `ascii` / `utf16` string listelerinden en az biri maksimum sayı sınırı nedeniyle kırpıldı. (IOC kaynak string'leri kırpma sınırının dışında kalsa bile `strings` listesinde korunur.)
+- `"ok"`: PE analizi, `capa` ve `yara` taramaları eksiksiz tamamlandı (`tools.capa.status == "ok"` ve `tools.yara.status == "ok"`), `.NET` sınırlaması veya string liste kırpılması yok.
+- `"partial"`: Analiz tamamlandı ancak kapsam sınırlı (`.NET` CLR dosyası tespit edildiğinde `analysis_scope = "limited"`), string listelerinden en az biri kırpıldı **veya** `capa` / `yara` araçlarından en az biri `"skipped"`, `"error"` veya `"timeout"` durumundaysa (kural klasörü yoksa/boşsa, araç hata verirse veya süre aşılırsa).
 - `"error"`: Dosya bulunamadı, okunamadı, `50 MB` boyut sınırını aştı, boş (0 byte), PE formatında değil veya PE başlığı bozuk.
 
 ---
@@ -50,13 +53,18 @@ Bu belge, `core.pe_analyzer` ve `analyze <dosya>` komut satırı aracının üre
   "has_signature": true,
   "signature_note": "İmza tablosu (Security Directory) mevcut; kriptografik doğrulama yapılmadı.",
   "is_dotnet": false,
-  "analysis_scope": "full"
+  "analysis_scope": "full",
+  "packing_suspicion": {
+    "suspected": false,
+    "reasons": []
+  }
 }
 ```
 - `compile_time_utc`: ISO-8601 UTC string veya geçersiz/sıfır ise `null`. Sahte olabileceği için kesin bilgi sayılmaz.
 - `has_signature`: Yalnızca `IMAGE_DIRECTORY_ENTRY_SECURITY` girişinin varlığını belirtir; imzanın geçerli veya güvenilir olduğunu göstermez.
 - `is_dotnet`: CLR (.NET) başlığı (`IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR`) varsa `true`.
 - `analysis_scope`: `"full"` | `"limited"`. `.NET` dosyalarında `"limited"` olur ve `warnings` listesine uyarı eklenir.
+- `packing_suspicion`: Çalıştırılabilir (`X` izinli) bölümlerde yüksek entropi (`>= 7.0`) veya çok az import fonksiyonu (`<= 5`, `.NET` hariç) varsa `suspected: true` ve Türkçe nedenler listesi döner.
 
 ### 3. `sections`
 ```json
@@ -150,12 +158,69 @@ URL, IP, registry yolu ve dosya yolu listeleri, ASCII/UTF-16 listeleri kırpılm
 ```
 - `truncated`: Tekil string uzunluğu `max_string_length` sınırını aşarsa `true` olur ve değer kırpılır.
 
-### 7. `limits`
+### 7. `capabilities`
+`capa` tarafından tespit edilen davranışsal yetenekler (`CAPA-001` vb.). Adres listesi bulgu başına en fazla `20` adet ile sınırlandırılır; toplam eşleşme sayısı `matches_count` alanında korunur.
+```json
+[
+  {
+    "id": "CAPA-001",
+    "name": "create process",
+    "namespace": "host-interaction/process/create",
+    "scope": "function",
+    "mbc": ["Process::Create Process [C0017]"],
+    "attack": ["Execution::Command and Scripting Interpreter [T1059]"],
+    "matches_count": 2,
+    "addresses": ["0x004012a0", "0x00401500"]
+  }
+]
+```
+
+### 8. `yara_matches`
+YARA kurallarıyla eşleşen imzalar (`YARA-001` vb.).
+```json
+[
+  {
+    "id": "YARA-001",
+    "rule": "APT_Example_Rule",
+    "namespace": "default",
+    "tags": ["malware"],
+    "meta": {"description": "Örnek kural"},
+    "strings_matched": [
+      {
+        "identifier": "$s1",
+        "offset": "0x00000400",
+        "matched_data_preview": "http://example.com"
+      }
+    ]
+  }
+]
+```
+
+### 9. `tools`
+Her harici analiz aracının çalışma durumunu bildirir (`"Bulgu yok"` ile `"Tarama yapılamadı"` ayrımı için):
+```json
+{
+  "capa": {
+    "status": "ok",
+    "rules_version": "v9.4.0",
+    "duration_seconds": 4.215
+  },
+  "yara": {
+    "status": "skipped",
+    "rules_version": null,
+    "duration_seconds": 0.002
+  }
+}
+```
+- `status`: `"ok"` | `"skipped"` | `"error"` | `"timeout"`.
+
+### 10. `limits`
 Her liste için toplam ve gösterilen öğe sayısını bildirir:
 ```json
 {
   "max_file_size_bytes": 52428800,
   "max_string_length": 512,
+  "max_capa_addresses_per_match": 20,
   "ascii_strings": { "total": 2500, "shown": 2000, "truncated": true },
   "utf16_strings": { "total": 120, "shown": 120, "truncated": false },
   "sections": { "total": 5, "shown": 5 },
@@ -164,14 +229,16 @@ Her liste için toplam ve gösterilen öğe sayısını bildirir:
   "urls": { "total": 3, "shown": 3 },
   "ips": { "total": 1, "shown": 1 },
   "registry_paths": { "total": 0, "shown": 0 },
-  "file_paths": { "total": 4, "shown": 4 }
+  "file_paths": { "total": 4, "shown": 4 },
+  "capabilities": { "total": 12, "shown": 12 },
+  "yara_matches": { "total": 1, "shown": 1 }
 }
 ```
 
-### 8. Hata Durumu Örneği (PE Olmayan / Bozuk Dosya)
+### 11. Hata Durumu Örneği (PE Olmayan / Bozuk Dosya)
 ```json
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "status": "error",
   "error": {
     "code": "INVALID_PE",
@@ -196,9 +263,16 @@ Her liste için toplam ve gösterilen öğe sayısını bildirir:
     "registry_paths": [],
     "file_paths": []
   },
+  "capabilities": [],
+  "yara_matches": [],
+  "tools": {
+    "capa": { "status": "skipped", "rules_version": null, "duration_seconds": 0.0 },
+    "yara": { "status": "skipped", "rules_version": null, "duration_seconds": 0.0 }
+  },
   "limits": {
     "max_file_size_bytes": 52428800,
     "max_string_length": 512,
+    "max_capa_addresses_per_match": 20,
     "ascii_strings": { "total": 0, "shown": 0, "truncated": false },
     "utf16_strings": { "total": 0, "shown": 0, "truncated": false },
     "sections": { "total": 0, "shown": 0 },
@@ -207,7 +281,9 @@ Her liste için toplam ve gösterilen öğe sayısını bildirir:
     "urls": { "total": 0, "shown": 0 },
     "ips": { "total": 0, "shown": 0 },
     "registry_paths": { "total": 0, "shown": 0 },
-    "file_paths": { "total": 0, "shown": 0 }
+    "file_paths": { "total": 0, "shown": 0 },
+    "capabilities": { "total": 0, "shown": 0 },
+    "yara_matches": { "total": 0, "shown": 0 }
   },
   "warnings": [
     "Dosya geçerli bir PE olmadığı için analiz yapılamadı."
