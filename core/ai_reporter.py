@@ -57,7 +57,11 @@ ZORUNLU GÜVENLİK VE YORUM KURALLARI:
 4. `tools.capa.status` veya `tools.yara.status` değeri "ok" değilse, `pe.analysis_scope` "limited" ise ya da `pe.packing_suspicion.suspected` true ise bu belirsizlikleri ve analiz sınırlamalarını `unknowns` listesine mutlaka yaz.
 5. `capa` ve `yara` araçlarının ikisi de "ok" değilse `risk` asla "düşük" olamaz ("belirlenemedi" veya kanıta göre "şüpheli"/"yüksek" seçilmelidir).
 6. `findings` içindeki her bulguda yalnızca analiz JSON'unda gerçekten bulunan kanıt kimliklerini (`CAPA-001`, `YARA-001`, `IMP-001`, `IOC-001`, `STR-001`, `SEC-001`, `EXP-001`) `evidence_ids` alanında belirt; kimlik uydurma.
-7. Tüm metin alanlarını (`summary`, `likely_purpose`, `recommendation`, `findings[].claim`, `unknowns`) açık, sade ve teknik olarak doğru Türkçe ile yaz."""
+7. Her `findings` iddiası (`claim`), `evidence_ids` içinde gösterdiği kanıtların söylediğinden fazlasını söyleyemez; kanıtta yer almayan algoritma, davranış veya niyet ekleme.
+8. Dosya adı (`file.name`) dosyanın amacı için kanıt sayılmaz; değerlendirmeyi yalnızca teknik kanıtlara (import, capa, YARA, IOC) dayandır.
+9. `summary` ve `likely_purpose` alanları yalnızca `findings` içindeki kanıtlı bulgulara dayanmalıdır; `findings` listesinde desteklenmeyen bir iddia özet veya amaçta yer alamaz.
+10. `recommendation` alanında dinamik veya davranışsal analiz önerilirse mutlaka "izole ortam" ifadesini kullan.
+11. Tüm metin alanlarını (`summary`, `likely_purpose`, `recommendation`, `findings[].claim`, `unknowns`) açık, sade ve teknik olarak doğru Türkçe ile yaz."""
 
 
 class FindingItem(BaseModel):
