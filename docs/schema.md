@@ -250,6 +250,13 @@ Her liste için toplam ve gösterilen öğe sayısını bildirir:
   },
   "ai_report": {
     "risk": "şüpheli",
+    "risk_reasons": [
+      {
+        "rule": "OTHER_YARA_MATCH",
+        "reason": "Genel/şüpheli veya düşük güvenli YARA kuralı eşleşmesi tespit edildi.",
+        "evidence_ids": ["YARA-001"]
+      }
+    ],
     "summary": "Dosyanın sade Türkçe özeti.",
     "likely_purpose": "Olası amaç açıklaması.",
     "recommendation": "Önerilen sonraki adım.",

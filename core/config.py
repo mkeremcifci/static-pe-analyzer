@@ -13,6 +13,39 @@ AI_TIMEOUT_SECONDS = 60.0
 MAX_AI_PAYLOAD_BYTES = 60_000
 MAX_NOTABLE_STRINGS_FOR_AI = 50
 
+# Deterministik risk değerlendirme kuralları (ilk taslak; signature-base ve capa-rules için)
+YARA_STRONG_RULE_PREFIXES = (
+    "MAL_",
+    "APT_",
+    "APT30_",
+    "RANSOM_",
+    "CRIME_",
+    "EXPL_",
+    "EXP_",
+    "IMPLANT_",
+    "WEBSHELL_",
+    "COBALTSTRIKE_",
+    "EQUATIONGROUP_",
+    "EQGRP_",
+)
+YARA_WEAK_RULE_PREFIXES = ("PUA_", "SUSP_", "HKTL_", "GEN_")
+YARA_NOISY_TAGS = ("HIGHVOL",)
+YARA_STRONG_SCORE_THRESHOLD = 75
+
+# Hassas capa yetenek adları (küçük harf, tam/alt-dize eşleşmesi için)
+SENSITIVE_CAPA_RULE_NAMES = (
+    "log keystrokes via polling",
+    "log keystrokes via hook",
+    "log keystrokes",
+    "capture screenshot",
+    "create reverse shell",
+    "inject dll",
+    "inject shellcode",
+    "inject thread",
+    "inject pe",
+    "process hollowing",
+)
+
 # Proje kök dizini ve varsayılan kural klasörleri
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CAPA_RULES_DIR = Path(

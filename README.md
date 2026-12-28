@@ -68,7 +68,9 @@ python -m core.cli analyze path/to/file.exe \
 
 ## Yapay Zeka Raporu (`--ai` ve `--dry-run`)
 
-Yapay zeka yorumu yalnızca `--ai` bayrağı verildiğinde çalışır; dosya ikilisi API'ye gönderilmez, yalnızca maskelenmiş ve boyut sınırına göre küçültülmüş analiz JSON'u gönderilir. API anahtarı `GEMINI_API_KEY` ortam değişkeninden veya proje kökündeki `.env` dosyasından okunur.
+Yapay zeka yorumu yalnızca `--ai` bayrağı verildiğinde çalışır; dosya ikilisi ve dosya adı API'ye gönderilmez, yalnızca maskelenmiş ve boyut sınırına göre küçültülmüş analiz JSON'u gönderilir. API anahtarı `GEMINI_API_KEY` ortam değişkeninden veya proje kökündeki `.env` dosyasından okunur.
+
+> **Not (İlk Taslak Risk Kuralları):** Risk seviyesi (`yüksek`, `şüpheli`, `belirlenemedi`, `düşük`) ve öneri (`recommendation`) yapay zeka tarafından değil, `core/config.py` içindeki sabit kurallarla belirlenir; yapay zeka yalnızca kanıtları açıklar. Bu YARA/capa risk eşikleri ilk taslaktır ve henüz az sayıda örnekle denenmiştir.
 
 ```bash
 # Gönderilecek sistem talimatını, veriyi ve küçültme özetini API çağrısı yapmadan gör:
