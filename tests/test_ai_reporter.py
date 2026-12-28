@@ -341,3 +341,126 @@ def test_cli_without_ai_does_not_call_gemini_and_dry_run_works_without_key(
     assert out_dry["system_instruction"] == SYSTEM_INSTRUCTION
     assert "contents_payload" in out_dry
     assert "payload_reduction" in out_dry
+
+
+def test_503_retries_with_exponential_backoff_and_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    data = _sample_analysis_result()
+    sleep_calls: list[float] = []
+    attempts = 0
+    valid_json = json.dumps(
+        {
+            "risk": "şüpheli",
+            "summary": "Özet",
+            "likely_purpose": "Amaç",
+            "recommendation": "Öneri",
+            "findings": [],
+            "unknowns": [],
+        },
+        ensure_ascii=False,
+    )
+
+    class _FlakyModels:
+        def generate_content(self, **kwargs: Any) -> Any:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise APIError(503, {"error": {"message": "unavailable"}})
+            return SimpleNamespace(text=valid_json)
+
+    fake_client = SimpleNamespace(models=_FlakyModels())
+    ai_status, ai_report, ai_warnings = generate_ai_report(
+        data, client=fake_client, sleep_fn=sleep_calls.append
+    )
+
+    assert attempts == 3
+    assert sleep_calls == [1.0, 2.0]
+    assert ai_status["status"] == "ok"
+    assert ai_report is not None
+    assert ai_warnings == []
+
+
+def test_503_exhausts_two_retries_and_returns_clear_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    data = _sample_analysis_result()
+    sleep_calls: list[float] = []
+    fake_client = _FakeClient(exc=APIError(503, {"error": {"message": "unavailable"}}))
+
+    ai_status, ai_report, ai_warnings = generate_ai_report(
+        data, client=fake_client, sleep_fn=sleep_calls.append
+    )
+
+    assert len(fake_client.models.calls) == 3
+    assert sleep_calls == [1.0, 2.0]
+    assert ai_status["status"] == "error"
+    assert "503" in ai_status["error"]
+    assert ai_report is None
+    assert len(ai_warnings) == 1
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_fragment"),
+    [
+        (404, "404"),
+        (429, "429"),
+    ],
+)
+def test_404_and_429_return_immediately_without_retry(
+    monkeypatch: pytest.MonkeyPatch, code: int, expected_fragment: str
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    data = _sample_analysis_result()
+    sleep_calls: list[float] = []
+    fake_client = _FakeClient(exc=APIError(code, {"error": {"message": "err"}}))
+
+    ai_status, ai_report, ai_warnings = generate_ai_report(
+        data, client=fake_client, sleep_fn=sleep_calls.append
+    )
+
+    assert len(fake_client.models.calls) == 1
+    assert sleep_calls == []
+    assert ai_status["status"] == "error"
+    assert expected_fragment in ai_status["error"]
+    assert ai_report is None
+    assert len(ai_warnings) == 1
+
+
+def test_notable_strings_captures_cmd_and_powershell() -> None:
+    data = _sample_analysis_result()
+    data["strings"]["ascii"] = [
+        {
+            "id": "STR-010",
+            "value": "cmd.exe /c whoami",
+            "encoding": "ascii",
+            "offset": "0x00001000",
+            "truncated": False,
+        },
+        {
+            "id": "STR-011",
+            "value": "powershell -enc SQBFAFgA",
+            "encoding": "ascii",
+            "offset": "0x00001020",
+            "truncated": False,
+        },
+        {
+            "id": "STR-012",
+            "value": "siradan bir metin",
+            "encoding": "ascii",
+            "offset": "0x00001040",
+            "truncated": False,
+        },
+    ]
+    data["strings"]["utf16"] = []
+
+    payload, _ = prepare_ai_payload(data, max_payload_bytes=60_000)
+    notable = {item["id"]: item["value"] for item in payload["notable_strings"]}
+
+    assert "STR-010" in notable
+    assert notable["STR-010"] == "cmd.exe /c whoami"
+    assert "STR-011" in notable
+    assert notable["STR-011"] == "powershell -enc SQBFAFgA"
+    assert "STR-012" not in notable

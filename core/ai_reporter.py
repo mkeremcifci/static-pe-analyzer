@@ -7,7 +7,7 @@ import json
 import os
 import re
 import time
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from dotenv import load_dotenv
 from google import genai
@@ -358,11 +358,12 @@ def generate_ai_report(
     timeout_seconds: float | None = None,
     max_payload_bytes: int = MAX_AI_PAYLOAD_BYTES,
     client: Any | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, list[str]]:
     """Gemini API ile yapılandırılmış rapor üretir.
 
     Dönüş: (ai_status, ai_report, ai_warnings)
-    Hata, zaman aşımı veya kota aşımında istisna fırlatmaz; yerel analizi korur.
+    503 hatalarında artan beklemeyle en fazla 2 kez yeniden dener; 404/429'da hemen döner.
     """
     load_dotenv(override=False)
 
@@ -393,89 +394,114 @@ def generate_ai_report(
     )
 
     started = time.monotonic()
-    try:
-        active_client = client or genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(timeout=int(timeout_sec * 1000)),
-        )
-        response = active_client.models.generate_content(
-            model=selected_model,
-            contents=user_content,
-            config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_INSTRUCTION,
-                response_mime_type="application/json",
-                response_schema=AIReportSchema,
-                temperature=0.2,
-            ),
-        )
-        duration = round(time.monotonic() - started, 3)
+    max_503_retries = 2
+    active_client = client or genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=int(timeout_sec * 1000)),
+    )
 
-        raw_text = getattr(response, "text", None)
-        if not raw_text:
-            raise ValueError("Gemini API boş yanıt döndürdü.")
+    for attempt in range(max_503_retries + 1):
+        try:
+            response = active_client.models.generate_content(
+                model=selected_model,
+                contents=user_content,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_INSTRUCTION,
+                    response_mime_type="application/json",
+                    response_schema=AIReportSchema,
+                    temperature=0.2,
+                ),
+            )
+            duration = round(time.monotonic() - started, 3)
 
-        parsed = AIReportSchema.model_validate_json(raw_text).model_dump()
-        enforced = _enforce_report_rules(parsed, analysis_result)
-        return (
-            {
-                "status": "ok",
-                "model": selected_model,
-                "error": None,
-                "duration_seconds": duration,
-            },
-            enforced,
-            ai_warnings,
-        )
+            raw_text = getattr(response, "text", None)
+            if not raw_text:
+                raise ValueError("Gemini API boş yanıt döndürdü.")
 
-    except TimeoutError:
-        duration = round(time.monotonic() - started, 3)
-        msg = f"Yapay zeka raporu zaman aşımına uğradı ({timeout_sec} sn)."
-        ai_warnings.append(msg)
-        return (
-            {
-                "status": "timeout",
-                "model": selected_model,
-                "error": msg,
-                "duration_seconds": duration,
-            },
-            None,
-            ai_warnings,
-        )
-    except APIError as exc:
-        duration = round(time.monotonic() - started, 3)
-        code = getattr(exc, "code", None)
-        if code in (408, 504):
-            status_val = "timeout"
-            msg = f"Gemini API zaman aşımı hatası (kod: {code})."
-        elif code == 429:
-            status_val = "error"
-            msg = "Gemini API kota/hız sınırına ulaşıldı (429)."
-        else:
-            status_val = "error"
-            msg = f"Gemini API hatası (kod: {code or 'bilinmiyor'})."
-        ai_warnings.append(msg)
-        return (
-            {
-                "status": status_val,
-                "model": selected_model,
-                "error": msg,
-                "duration_seconds": duration,
-            },
-            None,
-            ai_warnings,
-        )
-    except Exception as exc:
-        duration = round(time.monotonic() - started, 3)
-        # Anahtar sızıntısını önlemek için yalnızca istisna türünü ve güvenli özeti yaz
-        msg = f"Yapay zeka raporu üretilemedi ({type(exc).__name__})."
-        ai_warnings.append(msg)
-        return (
-            {
-                "status": "error",
-                "model": selected_model,
-                "error": msg,
-                "duration_seconds": duration,
-            },
-            None,
-            ai_warnings,
-        )
+            parsed = AIReportSchema.model_validate_json(raw_text).model_dump()
+            enforced = _enforce_report_rules(parsed, analysis_result)
+            return (
+                {
+                    "status": "ok",
+                    "model": selected_model,
+                    "error": None,
+                    "duration_seconds": duration,
+                },
+                enforced,
+                ai_warnings,
+            )
+
+        except TimeoutError:
+            duration = round(time.monotonic() - started, 3)
+            msg = f"Yapay zeka raporu zaman aşımına uğradı ({timeout_sec} sn)."
+            ai_warnings.append(msg)
+            return (
+                {
+                    "status": "timeout",
+                    "model": selected_model,
+                    "error": msg,
+                    "duration_seconds": duration,
+                },
+                None,
+                ai_warnings,
+            )
+        except APIError as exc:
+            code = getattr(exc, "code", None)
+            if code == 503 and attempt < max_503_retries:
+                sleep_fn(1.0 * (2**attempt))
+                continue
+
+            duration = round(time.monotonic() - started, 3)
+            if code in (408, 504):
+                status_val = "timeout"
+                msg = f"Gemini API zaman aşımı hatası (kod: {code})."
+            elif code == 404:
+                status_val = "error"
+                msg = f"Gemini modeli '{selected_model}' bulunamadı veya erişilemiyor (404)."
+            elif code == 429:
+                status_val = "error"
+                msg = "Gemini API kota veya hız sınırına ulaşıldı (429)."
+            elif code == 503:
+                status_val = "error"
+                msg = "Gemini API geçici olarak kullanılamıyor; 2 yeniden deneme başarısız oldu (503)."
+            else:
+                status_val = "error"
+                msg = f"Gemini API hatası (kod: {code or 'bilinmiyor'})."
+            ai_warnings.append(msg)
+            return (
+                {
+                    "status": status_val,
+                    "model": selected_model,
+                    "error": msg,
+                    "duration_seconds": duration,
+                },
+                None,
+                ai_warnings,
+            )
+        except Exception as exc:
+            duration = round(time.monotonic() - started, 3)
+            # Anahtar sızıntısını önlemek için yalnızca istisna türünü ve güvenli özeti yaz
+            msg = f"Yapay zeka raporu üretilemedi ({type(exc).__name__})."
+            ai_warnings.append(msg)
+            return (
+                {
+                    "status": "error",
+                    "model": selected_model,
+                    "error": msg,
+                    "duration_seconds": duration,
+                },
+                None,
+                ai_warnings,
+            )
+
+    # Döngü teorik olarak her zaman return eder
+    return (
+        {
+            "status": "error",
+            "model": selected_model,
+            "error": "Beklenmeyen yeniden deneme durumu.",
+            "duration_seconds": round(time.monotonic() - started, 3),
+        },
+        None,
+        ai_warnings,
+    )
