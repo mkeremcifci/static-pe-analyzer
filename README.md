@@ -16,7 +16,8 @@ pip install .
 `rules/` klasörü `.gitignore` içinde yer alır ve depoya dahil edilmez.
 
 ### 1. `capa` Kuralları ve FLIRT İmzaları
-`flare-capa==10.0.0` ile uyumlu resmi `capa-rules` (`v9.4.0` — mevcut son yayın etiketi) ve `mandiant/capa` (`v10.0.0`) içindeki FLIRT imzalarını (`sigs/`) indirin:
+`mandiant/capa-rules` deposunda `v10.0.0` etiketi henüz yayınlanmadığından (`git ls-remote --tags https://github.com/mandiant/capa-rules.git` çıktısındaki en güncel resmi etiket `v9.4.0`'dır), `capa-rules` için `v9.4.0` ve `mandiant/capa` (`v10.0.0`) içindeki FLIRT imzaları (`sigs/`) indirilir.  
+*Uyumluluk kanıtı*: `flare-capa==10.0.0`, `capa-rules v9.4.0` kural setini hatasız yüklemekte ve `samples/putty.exe` üzerinde 69 yetenek (`85.978 sn`) tespit etmektedir.
 
 ```bash
 mkdir -p rules

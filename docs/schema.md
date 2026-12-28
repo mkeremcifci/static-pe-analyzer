@@ -160,6 +160,8 @@ URL, IP, registry yolu ve dosya yolu listeleri, ASCII/UTF-16 listeleri kırpılm
 
 ### 7. `capabilities`
 `capa` tarafından tespit edilen davranışsal yetenekler (`CAPA-001` vb.). Adres listesi bulgu başına en fazla `20` adet ile sınırlandırılır; toplam eşleşme sayısı `matches_count` alanında korunur.
+
+> **Görev 3 (Yapay Zeka Yorumu) Notu:** `capabilities` bulguları yalnızca ikili dosyanın teknik olarak sahip olduğu davranışsal yetenekleri (ör. dosya açma, kayıt defteri okuma, ağ soketi vb.) gösterir; **tek başına zararlılık göstergesi değildir**. Örneğin temiz bir SSH istemcisi olan `putty.exe` üzerinde 69 yetenek tespit edilebilmektedir. Yapay zeka raporu bu yetenekleri tek başına "zararlı" olarak yorumlamamalı, bağlam, YARA eşleşmeleri ve IOC'lerle birlikte değerlendirmelidir.
 ```json
 [
   {
