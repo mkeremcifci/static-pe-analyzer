@@ -1,0 +1,500 @@
+"""Windows PE (EXE/DLL) dosyalarını çalıştırmadan statik olarak analiz eden modül."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pefile
+
+from core.config import (
+    MAX_ASCII_STRINGS,
+    MAX_FILE_SIZE_BYTES,
+    MAX_STRING_LENGTH,
+    MAX_UTF16_STRINGS,
+    MIN_STRING_LENGTH,
+    SCHEMA_VERSION,
+)
+
+# Derlenmiş regex desenleri (ASCII ve UTF-16LE için aynı karakter kümesi)
+_ASCII_STRING_RE = re.compile(rb"[\x20-\x7e]{" + str(MIN_STRING_LENGTH).encode() + rb",}")
+_UTF16_STRING_RE = re.compile(
+    rb"(?:[\x20-\x7e]\x00){" + str(MIN_STRING_LENGTH).encode() + rb",}"
+)
+
+_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_IP_RE = re.compile(
+    r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}"
+    r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b"
+)
+_REGISTRY_RE = re.compile(
+    r"\b(?:HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER|HKEY_CLASSES_ROOT|"
+    r"HKEY_USERS|HKEY_CURRENT_CONFIG|HKLM|HKCU|HKCR|HKU|HKCC)\\[^\s\"'<>]+",
+    re.IGNORECASE,
+)
+_FILE_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:\\(?:[^\\/:*?\"<>|\r\n]+\\)*[^\\/:*?\"<>|\r\n]+|"
+    r"\\(?:Windows|System32|SysWOW64|Program Files|ProgramData|Users)\\[^\s\"'<>]+)",
+    re.IGNORECASE,
+)
+
+_MACHINE_MAP = {
+    0x014C: "x86",
+    0x8664: "x64",
+    0x01C0: "ARM",
+    0x01C4: "ARMv7",
+    0xAA64: "ARM64",
+    0x0200: "IA64",
+}
+
+_COMPILE_TIME_NOTE = (
+    "Derlenme zamanı PE başlığından okunmuştur; sahte veya sıfırlanmış olabilir, kesin bilgi sayılmaz."
+)
+
+
+def _empty_limits() -> dict[str, Any]:
+    """Hata durumları için sıfırlanmış limits sözlüğü döndürür."""
+    return {
+        "max_file_size_bytes": MAX_FILE_SIZE_BYTES,
+        "max_string_length": MAX_STRING_LENGTH,
+        "ascii_strings": {"total": 0, "shown": 0, "truncated": False},
+        "utf16_strings": {"total": 0, "shown": 0, "truncated": False},
+        "sections": {"total": 0, "shown": 0},
+        "imports": {"total": 0, "shown": 0},
+        "exports": {"total": 0, "shown": 0},
+        "urls": {"total": 0, "shown": 0},
+        "ips": {"total": 0, "shown": 0},
+        "registry_paths": {"total": 0, "shown": 0},
+        "file_paths": {"total": 0, "shown": 0},
+    }
+
+
+def _build_error_result(
+    file_name: str,
+    size_bytes: int,
+    md5_hash: str | None,
+    sha256_hash: str | None,
+    code: str,
+    message: str,
+    warnings: list[str],
+) -> dict[str, Any]:
+    """Şemaya uygun hata JSON çıktısı oluşturur."""
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "status": "error",
+        "error": {"code": code, "message": message},
+        "file": {
+            "name": file_name,
+            "size_bytes": size_bytes,
+            "md5": md5_hash,
+            "sha256": sha256_hash,
+            "type": "other",
+        },
+        "pe": None,
+        "sections": [],
+        "imports": [],
+        "exports": [],
+        "strings": {
+            "ascii": [],
+            "utf16": [],
+            "urls": [],
+            "ips": [],
+            "registry_paths": [],
+            "file_paths": [],
+        },
+        "limits": _empty_limits(),
+        "warnings": warnings,
+    }
+
+
+def _format_compile_time(timestamp: int) -> str | None:
+    """PE TimeDateStamp değerini ISO-8601 UTC formatına çevirir."""
+    if not timestamp or timestamp < 0:
+        return None
+    try:
+        dt = datetime.fromtimestamp(timestamp, tz=timezone.utc)
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _get_subsystem_name(subsystem_val: int) -> str:
+    """PE subsystem sayısal değerini okunabilir ada dönüştürür."""
+    raw_name = pefile.SUBSYSTEM_TYPE.get(subsystem_val)
+    if isinstance(raw_name, str):
+        return raw_name.replace("IMAGE_SUBSYSTEM_", "")
+    return f"UNKNOWN_{subsystem_val}"
+
+
+def _has_directory_entry(pe: pefile.PE, entry_name: str) -> bool:
+    """Belirtilen PE DataDirectory girişinin dolu olup olmadığını kontrol eder."""
+    idx = pefile.DIRECTORY_ENTRY.get(entry_name)
+    if idx is None or not hasattr(pe, "OPTIONAL_HEADER"):
+        return False
+    data_dir = pe.OPTIONAL_HEADER.DATA_DIRECTORY
+    if idx >= len(data_dir):
+        return False
+    entry = data_dir[idx]
+    return bool(entry.VirtualAddress and entry.Size)
+
+
+def _extract_sections(pe: pefile.PE) -> list[dict[str, Any]]:
+    """PE bölümlerini benzersiz SEC-xxx kimlikleriyle çıkarır."""
+    sections: list[dict[str, Any]] = []
+    for idx, sec in enumerate(getattr(pe, "sections", []), start=1):
+        name = sec.Name.rstrip(b"\x00").decode("utf-8", errors="replace")
+        chars = sec.Characteristics
+        perms: list[str] = []
+        if chars & 0x40000000:
+            perms.append("R")
+        if chars & 0x80000000:
+            perms.append("W")
+        if chars & 0x20000000:
+            perms.append("X")
+        sections.append(
+            {
+                "id": f"SEC-{idx:03d}",
+                "name": name,
+                "virtual_size": int(sec.Misc_VirtualSize),
+                "raw_size": int(sec.SizeOfRawData),
+                "entropy": round(float(sec.get_entropy()), 4),
+                "permissions": perms,
+            }
+        )
+    return sections
+
+
+def _extract_imports(pe: pefile.PE) -> tuple[list[dict[str, Any]], int]:
+    """Normal ve gecikmeli (delay) import'ları IMP-xxx kimlikleriyle çıkarır."""
+    imports_out: list[dict[str, Any]] = []
+    imp_counter = 0
+
+    def _collect(entries: Any, is_delayed: bool) -> None:
+        nonlocal imp_counter
+        if not entries:
+            return
+        for entry in entries:
+            dll_bytes = getattr(entry, "dll", b"") or b""
+            dll_name = dll_bytes.decode("utf-8", errors="replace")
+            funcs: list[dict[str, Any]] = []
+            for sym in getattr(entry, "imports", []):
+                imp_counter += 1
+                raw_name = getattr(sym, "name", None)
+                func_name = (
+                    raw_name.decode("utf-8", errors="replace")
+                    if isinstance(raw_name, (bytes, bytearray))
+                    else None
+                )
+                ordinal = getattr(sym, "ordinal", None)
+                funcs.append(
+                    {
+                        "id": f"IMP-{imp_counter:03d}",
+                        "name": func_name,
+                        "ordinal": int(ordinal) if ordinal is not None else None,
+                    }
+                )
+            imports_out.append(
+                {
+                    "dll": dll_name,
+                    "is_delayed": is_delayed,
+                    "functions": funcs,
+                }
+            )
+
+    _collect(getattr(pe, "DIRECTORY_ENTRY_IMPORT", None), is_delayed=False)
+    _collect(getattr(pe, "DIRECTORY_ENTRY_DELAY_IMPORT", None), is_delayed=True)
+    return imports_out, imp_counter
+
+
+def _extract_exports(pe: pefile.PE) -> list[dict[str, Any]]:
+    """Export edilen sembolleri EXP-xxx kimlikleriyle çıkarır."""
+    exports_out: list[dict[str, Any]] = []
+    export_dir = getattr(pe, "DIRECTORY_ENTRY_EXPORT", None)
+    if not export_dir:
+        return exports_out
+    for idx, sym in enumerate(getattr(export_dir, "symbols", []), start=1):
+        raw_name = getattr(sym, "name", None)
+        name = (
+            raw_name.decode("utf-8", errors="replace")
+            if isinstance(raw_name, (bytes, bytearray))
+            else None
+        )
+        exports_out.append(
+            {
+                "id": f"EXP-{idx:03d}",
+                "name": name,
+                "ordinal": int(sym.ordinal),
+                "rva": f"0x{int(sym.address):08x}",
+            }
+        )
+    return exports_out
+
+
+def _extract_strings_and_iocs(
+    raw_bytes: bytes,
+    warnings: list[str],
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any], bool]:
+    """Tüm ASCII/UTF-16LE string'lerden IOC'leri çıkarır, sonra string listelerini kırpar."""
+    all_strings: list[tuple[str, str, str, int]] = []  # (id, text, encoding, offset)
+    str_counter = 0
+
+    for match in _ASCII_STRING_RE.finditer(raw_bytes):
+        str_counter += 1
+        text = match.group().decode("ascii", errors="replace")
+        all_strings.append((f"STR-{str_counter:03d}", text, "ascii", match.start()))
+
+    for match in _UTF16_STRING_RE.finditer(raw_bytes):
+        str_counter += 1
+        text = match.group().decode("utf-16le", errors="replace")
+        all_strings.append((f"STR-{str_counter:03d}", text, "utf-16le", match.start()))
+
+    # Kırpma öncesi TÜM string'lerden URL, IP, registry ve dosya yolu çıkarımı
+    ioc_counter = 0
+    seen_iocs: set[tuple[str, str]] = set()
+    ioc_string_ids: set[str] = set()
+    urls: list[dict[str, Any]] = []
+    ips: list[dict[str, Any]] = []
+    registry_paths: list[dict[str, Any]] = []
+    file_paths: list[dict[str, Any]] = []
+
+    def _add_iocs(pattern: re.Pattern[str], bucket: list[dict[str, Any]], kind: str, str_id: str, text: str) -> None:
+        nonlocal ioc_counter
+        for m in pattern.finditer(text):
+            val = m.group().rstrip(".,;:")
+            if not val or (kind, val) in seen_iocs:
+                continue
+            seen_iocs.add((kind, val))
+            ioc_string_ids.add(str_id)
+            ioc_counter += 1
+            bucket.append({"id": f"IOC-{ioc_counter:03d}", "value": val, "string_id": str_id})
+
+    for str_id, text, _, _ in all_strings:
+        _add_iocs(_URL_RE, urls, "url", str_id, text)
+        _add_iocs(_IP_RE, ips, "ip", str_id, text)
+        _add_iocs(_REGISTRY_RE, registry_paths, "reg", str_id, text)
+        _add_iocs(_FILE_PATH_RE, file_paths, "path", str_id, text)
+
+    # Tekil string uzunluk kırpması ve liste sınırlandırması (IOC kaynakları korunur)
+    ascii_all: list[dict[str, Any]] = []
+    utf16_all: list[dict[str, Any]] = []
+    for str_id, text, encoding, offset in all_strings:
+        is_truncated = len(text) > MAX_STRING_LENGTH
+        value = text[:MAX_STRING_LENGTH] if is_truncated else text
+        item = {
+            "id": str_id,
+            "value": value,
+            "encoding": encoding,
+            "offset": f"0x{offset:08x}",
+            "truncated": is_truncated,
+        }
+        if encoding == "ascii":
+            ascii_all.append(item)
+        else:
+            utf16_all.append(item)
+
+    def _clip_preserving_iocs(items: list[dict[str, Any]], limit: int) -> tuple[list[dict[str, Any]], bool]:
+        if len(items) <= limit:
+            return items, False
+        shown = list(items[:limit])
+        shown_ids = {item["id"] for item in shown}
+        for item in items[limit:]:
+            if item["id"] in ioc_string_ids and item["id"] not in shown_ids:
+                shown.append(item)
+                shown_ids.add(item["id"])
+        return shown, True
+
+    ascii_shown, ascii_truncated = _clip_preserving_iocs(ascii_all, MAX_ASCII_STRINGS)
+    utf16_shown, utf16_truncated = _clip_preserving_iocs(utf16_all, MAX_UTF16_STRINGS)
+
+    if ascii_truncated:
+        warnings.append(
+            f"ASCII string sayısı sınırı aşıldı ({len(ascii_all)} -> {len(ascii_shown)}); "
+            "liste kırpıldı (IOC kaynakları korundu)."
+        )
+    if utf16_truncated:
+        warnings.append(
+            f"UTF-16 string sayısı sınırı aşıldı ({len(utf16_all)} -> {len(utf16_shown)}); "
+            "liste kırpıldı (IOC kaynakları korundu)."
+        )
+
+    strings_dict = {
+        "ascii": ascii_shown,
+        "utf16": utf16_shown,
+        "urls": urls,
+        "ips": ips,
+        "registry_paths": registry_paths,
+        "file_paths": file_paths,
+    }
+    string_limits = {
+        "ascii_strings": {
+            "total": len(ascii_all),
+            "shown": len(ascii_shown),
+            "truncated": ascii_truncated,
+        },
+        "utf16_strings": {
+            "total": len(utf16_all),
+            "shown": len(utf16_shown),
+            "truncated": utf16_truncated,
+        },
+        "urls": {"total": len(urls), "shown": len(urls)},
+        "ips": {"total": len(ips), "shown": len(ips)},
+        "registry_paths": {"total": len(registry_paths), "shown": len(registry_paths)},
+        "file_paths": {"total": len(file_paths), "shown": len(file_paths)},
+    }
+    return strings_dict, string_limits, (ascii_truncated or utf16_truncated)
+
+
+def analyze_pe_file(file_path: str | Path) -> dict[str, Any]:
+    """Verilen Windows PE dosyasını çalıştırmadan analiz eder ve JSON uyumlu sözlük döndürür."""
+    path = Path(file_path)
+    file_name = path.name or str(path)
+    warnings: list[str] = []
+
+    if not path.exists():
+        msg = f"Dosya bulunamadı: {path}"
+        warnings.append(msg)
+        return _build_error_result(file_name, 0, None, None, "FILE_NOT_FOUND", msg, warnings)
+
+    if not path.is_file():
+        msg = f"Belirtilen yol bir dosya değil: {path}"
+        warnings.append(msg)
+        return _build_error_result(file_name, 0, None, None, "NOT_A_FILE", msg, warnings)
+
+    try:
+        size_bytes = path.stat().st_size
+    except OSError as exc:
+        msg = f"Dosya boyutu okunamadı: {exc}"
+        warnings.append(msg)
+        return _build_error_result(file_name, 0, None, None, "IO_ERROR", msg, warnings)
+
+    if size_bytes > MAX_FILE_SIZE_BYTES:
+        msg = (
+            f"Dosya boyutu ({size_bytes} byte) izin verilen maksimum sınırı "
+            f"({MAX_FILE_SIZE_BYTES} byte) aşıyor."
+        )
+        warnings.append(msg)
+        return _build_error_result(
+            file_name, size_bytes, None, None, "FILE_TOO_LARGE", msg, warnings
+        )
+
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        msg = f"Dosya okunamadı: {exc}"
+        warnings.append(msg)
+        return _build_error_result(
+            file_name, size_bytes, None, None, "IO_ERROR", msg, warnings
+        )
+
+    md5_hash = hashlib.md5(raw_bytes).hexdigest()
+    sha256_hash = hashlib.sha256(raw_bytes).hexdigest()
+
+    if size_bytes == 0:
+        msg = "Dosya boş (0 byte); geçerli bir PE dosyası değil."
+        warnings.append(msg)
+        return _build_error_result(
+            file_name, size_bytes, md5_hash, sha256_hash, "EMPTY_FILE", msg, warnings
+        )
+
+    pe: pefile.PE | None = None
+    try:
+        pe = pefile.PE(data=raw_bytes, fast_load=False)
+    except pefile.PEFormatError as exc:
+        msg = f"Dosya geçerli bir Windows PE (EXE/DLL) formatında değil veya başlığı bozuk: {exc}"
+        warnings.append("Dosya geçerli bir PE olmadığı için analiz yapılamadı.")
+        return _build_error_result(
+            file_name, size_bytes, md5_hash, sha256_hash, "INVALID_PE", msg, warnings
+        )
+    except Exception as exc:
+        msg = f"PE ayrıştırma sırasında beklenmeyen hata oluştu: {exc}"
+        warnings.append("PE ayrıştırma hatası nedeniyle analiz tamamlanamadı.")
+        return _build_error_result(
+            file_name, size_bytes, md5_hash, sha256_hash, "PE_PARSE_ERROR", msg, warnings
+        )
+
+    try:
+        if pe.is_dll():
+            file_type = "DLL"
+        elif pe.is_exe():
+            file_type = "EXE"
+        else:
+            file_type = "other"
+
+        machine = int(getattr(pe.FILE_HEADER, "Machine", 0))
+        architecture = _MACHINE_MAP.get(machine, f"0x{machine:04x}")
+        compile_time_utc = _format_compile_time(
+            int(getattr(pe.FILE_HEADER, "TimeDateStamp", 0))
+        )
+        subsystem_val = int(getattr(pe.OPTIONAL_HEADER, "Subsystem", 0))
+        subsystem = _get_subsystem_name(subsystem_val)
+
+        has_signature = _has_directory_entry(pe, "IMAGE_DIRECTORY_ENTRY_SECURITY")
+        signature_note = (
+            "İmza tablosu (Security Directory) mevcut; kriptografik olarak doğrulanmadı."
+            if has_signature
+            else "İmza tablosu bulunamadı."
+        )
+        if has_signature:
+            warnings.append(
+                "Dosyada imza tablosu bulunuyor ancak imza kriptografik olarak doğrulanmadı."
+            )
+
+        is_dotnet = _has_directory_entry(pe, "IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR")
+        analysis_scope = "limited" if is_dotnet else "full"
+        if is_dotnet:
+            warnings.append(
+                ".NET (CLR) dosyası tespit edildi; yalnızca sınırlı analiz yapıldı."
+            )
+
+        sections = _extract_sections(pe)
+        imports, total_import_funcs = _extract_imports(pe)
+        exports = _extract_exports(pe)
+    finally:
+        pe.close()
+
+    strings_dict, string_limits, strings_clipped = _extract_strings_and_iocs(
+        raw_bytes, warnings
+    )
+
+    status = "partial" if (is_dotnet or strings_clipped) else "ok"
+
+    limits = {
+        "max_file_size_bytes": MAX_FILE_SIZE_BYTES,
+        "max_string_length": MAX_STRING_LENGTH,
+        **string_limits,
+        "sections": {"total": len(sections), "shown": len(sections)},
+        "imports": {"total": total_import_funcs, "shown": total_import_funcs},
+        "exports": {"total": len(exports), "shown": len(exports)},
+    }
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "status": status,
+        "error": None,
+        "file": {
+            "name": file_name,
+            "size_bytes": size_bytes,
+            "md5": md5_hash,
+            "sha256": sha256_hash,
+            "type": file_type,
+        },
+        "pe": {
+            "architecture": architecture,
+            "compile_time_utc": compile_time_utc,
+            "compile_time_note": _COMPILE_TIME_NOTE,
+            "subsystem": subsystem,
+            "has_signature": has_signature,
+            "signature_note": signature_note,
+            "is_dotnet": is_dotnet,
+            "analysis_scope": analysis_scope,
+        },
+        "sections": sections,
+        "imports": imports,
+        "exports": exports,
+        "strings": strings_dict,
+        "limits": limits,
+        "warnings": warnings,
+    }

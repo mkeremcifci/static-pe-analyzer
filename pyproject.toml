@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pe-analyzer"
+version = "0.1.0"
+description = "Windows PE (EXE/DLL) dosyalarını çalıştırmadan analiz eden statik analiz aracı"
+requires-python = ">=3.11"
+dependencies = [
+    "pefile==2024.8.26",
+]
+
+[project.scripts]
+analyze = "core.cli:analyze_entrypoint"
+
+[tool.setuptools]
+packages = ["core"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
