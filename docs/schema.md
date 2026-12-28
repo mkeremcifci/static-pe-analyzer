@@ -1,4 +1,4 @@
-# PE Analiz Çıktısı JSON Şeması (`schema_version: "1.1.0"`)
+# PE Analiz Çıktısı JSON Şeması (`schema_version: "1.2.0"`)
 
 Bu belge, `core.pe_analyzer` ve `analyze <dosya>` komut satırı aracının ürettiği JSON çıktısının resmi şemasını tanımlar.
 
@@ -6,7 +6,7 @@ Bu belge, `core.pe_analyzer` ve `analyze <dosya>` komut satırı aracının üre
 
 | Alan | Tür | Açıklama |
 | :--- | :--- | :--- |
-| `schema_version` | `string` | Şema sürümü (`"1.1.0"`). |
+| `schema_version` | `string` | Şema sürümü (`"1.2.0"`). |
 | `status` | `string` | `"ok"` \| `"partial"` \| `"error"` (Aşağıdaki kurallara göre atanır). |
 | `error` | `object \| null` | Hata durumunda `{"code": string, "message": string}`, aksi halde `null`. |
 | `file` | `object` | Dosya kimlik ve özet bilgileri. |
@@ -20,6 +20,8 @@ Bu belge, `core.pe_analyzer` ve `analyze <dosya>` komut satırı aracının üre
 | `tools` | `object` | `capa` ve `yara` araçlarının çalışma durumu, kural sürümü ve süresi. |
 | `limits` | `object` | Uygulanan sınırlar ve her liste için toplam/gösterilen sayılar. |
 | `warnings` | `array<string>` | Analiz sırasındaki Türkçe uyarılar. |
+| `ai_status` | `object` *(isteğe bağlı)* | `--ai` kullanıldığında yapay zeka raporlama durumu (`status`, `model`, `error`, `duration_seconds`). |
+| `ai_report` | `object \| null` *(isteğe bağlı)* | `--ai` kullanıldığında Gemini tarafından üretilen yapılandırılmış Türkçe rapor; hata/atlama durumunda `null`. |
 
 ### `status` Değer Kuralları
 - `"ok"`: PE analizi, `capa` ve `yara` taramaları eksiksiz tamamlandı (`tools.capa.status == "ok"` ve `tools.yara.status == "ok"`), `.NET` sınırlaması veya string liste kırpılması yok.
@@ -237,10 +239,41 @@ Her liste için toplam ve gösterilen öğe sayısını bildirir:
 }
 ```
 
-### 11. Hata Durumu Örneği (PE Olmayan / Bozuk Dosya)
+### 11. `ai_status` ve `ai_report` *(İsteğe Bağlı, `--ai` ile eklenir)*
 ```json
 {
-  "schema_version": "1.1.0",
+  "ai_status": {
+    "status": "ok",
+    "model": "gemini-3.8-flash",
+    "error": null,
+    "duration_seconds": 1.842
+  },
+  "ai_report": {
+    "risk": "şüpheli",
+    "summary": "Dosyanın sade Türkçe özeti.",
+    "likely_purpose": "Olası amaç açıklaması.",
+    "recommendation": "Önerilen sonraki adım.",
+    "findings": [
+      {
+        "claim": "Kanıt kimliğine dayalı teknik bulgu.",
+        "evidence_ids": ["CAPA-001", "IMP-001"],
+        "confidence": "orta"
+      }
+    ],
+    "unknowns": [
+      "Varsa eksik araç veya belirsizlik notları."
+    ]
+  }
+}
+```
+- `ai_status.status`: `"ok"` | `"skipped"` | `"error"` | `"timeout"`.
+- `ai_report.risk`: `"düşük"` | `"şüpheli"` | `"yüksek"` | `"belirlenemedi"`. (`capa` ve `yara` ikisi de `"ok"` değilse `"düşük"` olamaz.)
+- `ai_report.findings[].confidence`: `"düşük"` | `"orta"` | `"yüksek"`.
+
+### 12. Hata Durumu Örneği (PE Olmayan / Bozuk Dosya)
+```json
+{
+  "schema_version": "1.2.0",
   "status": "error",
   "error": {
     "code": "INVALID_PE",

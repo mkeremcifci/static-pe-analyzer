@@ -86,7 +86,7 @@ def test_capa_and_yara_matches_with_unique_ids_and_externals(tmp_path: Path) -> 
         yara_rules_dir=yara_rules,
     )
 
-    assert res["schema_version"] == "1.1.0"
+    assert res["schema_version"] == "1.2.0"
     assert res["status"] == "ok"
     assert res["tools"]["capa"]["status"] == "ok"
     assert res["tools"]["capa"]["rules_version"] == "v10.0.0-test"

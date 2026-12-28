@@ -66,6 +66,18 @@ python -m core.cli analyze path/to/file.exe \
   --yara-timeout 60
 ```
 
+## Yapay Zeka Raporu (`--ai` ve `--dry-run`)
+
+Yapay zeka yorumu yalnızca `--ai` bayrağı verildiğinde çalışır; dosya ikilisi API'ye gönderilmez, yalnızca maskelenmiş ve boyut sınırına göre küçültülmüş analiz JSON'u gönderilir. API anahtarı `GEMINI_API_KEY` ortam değişkeninden veya proje kökündeki `.env` dosyasından okunur.
+
+```bash
+# Gönderilecek sistem talimatını, veriyi ve küçültme özetini API çağrısı yapmadan gör:
+analyze path/to/file.exe --dry-run
+
+# Gemini ile yapılandırılmış Türkçe rapor üret (varsayılan model: gemini-3.8-flash):
+analyze path/to/file.exe --ai -o rapor.json
+```
+
 ## Testleri Çalıştırma
 
 Testler çevrimdışıdır; internete ve `samples/` klasörüne bağımlı değildir:

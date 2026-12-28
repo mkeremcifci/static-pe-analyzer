@@ -11,6 +11,8 @@ dependencies = [
     "pefile==2024.8.26",
     "flare-capa==10.0.0",
     "yara-python==4.5.4",
+    "google-genai==3.12.0",
+    "python-dotenv==1.2.5",
 ]
 
 [project.scripts]
