@@ -8,7 +8,7 @@ from pathlib import Path
 SCHEMA_VERSION = "1.3.0"
 
 # Yapay zeka raporlama ayarları
-DEFAULT_AI_MODEL = os.environ.get("AI_MODEL", "gemini-3.8-flash")
+DEFAULT_AI_MODEL = os.environ.get("AI_MODEL", "gemini-3.5-flash-lite")
 AI_TIMEOUT_SECONDS = 60.0
 MAX_AI_PAYLOAD_BYTES = 60_000
 MAX_NOTABLE_STRINGS_FOR_AI = 50

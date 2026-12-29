@@ -264,7 +264,7 @@ Her analiz çıktısında (yerel analizde, hata durumunda ve `--ai` ile) kod tar
 {
   "ai_status": {
     "status": "ok",
-    "model": "gemini-3.8-flash",
+    "model": "gemini-3.5-flash-lite",
     "error": null,
     "duration_seconds": 1.842
   },

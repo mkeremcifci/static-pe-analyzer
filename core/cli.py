@@ -61,7 +61,7 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--ai-model",
-        help="Kullanılacak Gemini model adı (varsayılan: gemini-3.8-flash)",
+        help="Kullanılacak Gemini model adı (varsayılan: gemini-3.5-flash-lite)",
         default=None,
     )
     parser.add_argument(

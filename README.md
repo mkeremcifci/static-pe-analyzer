@@ -76,8 +76,9 @@ Yapay zeka yorumu yalnızca `--ai` bayrağı verildiğinde çalışır; dosya ik
 # Gönderilecek sistem talimatını, veriyi ve küçültme özetini API çağrısı yapmadan gör:
 analyze path/to/file.exe --dry-run
 
-# Gemini ile yapılandırılmış Türkçe rapor üret (varsayılan model: gemini-3.8-flash):
+# Gemini ile yapılandırılmış Türkçe rapor üret (varsayılan model: gemini-3.5-flash-lite; --ai-model veya AI_MODEL ile değiştirilebilir):
 analyze path/to/file.exe --ai -o rapor.json
+analyze path/to/file.exe --ai --ai-model gemini-3.5-flash-lite -o rapor.json
 ```
 
 ## Testleri Çalıştırma

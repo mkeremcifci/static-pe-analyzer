@@ -237,7 +237,7 @@ def test_prompt_injection_stays_only_in_data_section(monkeypatch: pytest.MonkeyP
     )
 
     assert ai_status["status"] == "ok"
-    assert ai_status["model"] == "gemini-3.8-flash"
+    assert ai_status["model"] == "gemini-3.5-flash-lite"
     assert ai_report is not None
     assert warnings == []
     assert len(fake_client.models.calls) == 1
