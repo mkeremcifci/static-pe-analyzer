@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import multiprocessing
+import os
 import queue
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable
+
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 
 
 class AnalysisCancelledError(Exception):
@@ -50,6 +54,13 @@ def run_with_timeout(
     """
     if cancel_event is not None and cancel_event.is_set():
         return "cancelled", None
+
+    # pe-analyzer-ui / editable kurulumlarda spawn alt sürecinin core/ui paketlerini
+    # bulabilmesi için proje kökünü PYTHONPATH'e ekle.
+    current_pp = os.environ.get("PYTHONPATH", "")
+    pp_parts = [p for p in current_pp.split(os.pathsep) if p]
+    if _PROJECT_ROOT not in pp_parts:
+        os.environ["PYTHONPATH"] = os.pathsep.join([_PROJECT_ROOT, *pp_parts])
 
     ctx = multiprocessing.get_context("spawn")
     out_queue: Any = ctx.Queue()

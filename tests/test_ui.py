@@ -12,9 +12,15 @@ from typing import Any
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import PySide6
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
+
+os.environ.setdefault(
+    "QT_QPA_PLATFORM_PLUGIN_PATH",
+    str(Path(PySide6.__file__).resolve().parent / "Qt" / "plugins" / "platforms"),
+)
 
 from core._proc_utils import AnalysisCancelledError, run_with_timeout
 from core.ai_reporter import prepare_ai_payload
