@@ -4,7 +4,24 @@ from __future__ import annotations
 
 import multiprocessing
 import queue
+import threading
+import time
 from typing import Any, Callable
+
+
+class AnalysisCancelledError(Exception):
+    """Analiz kullanıcı tarafından iptal edildiğinde fırlatılır."""
+
+
+def _terminate_process(proc: multiprocessing.Process) -> None:
+    """Alt süreci sonlandırır; yanıt vermezse zorla öldürür."""
+    if not proc.is_alive():
+        return
+    proc.terminate()
+    proc.join(timeout=2.0)
+    if proc.is_alive():
+        proc.kill()
+        proc.join(timeout=2.0)
 
 
 def _worker_wrapper(
@@ -24,24 +41,39 @@ def run_with_timeout(
     fn: Callable[..., Any],
     args: tuple[Any, ...],
     timeout_seconds: float,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[str, Any]:
     """
     Verilen modül-üstü fonksiyonu izole bir alt süreçte zaman aşımıyla çalıştırır.
 
-    Dönüş: (durum, veri) -> durum 'ok' | 'error' | 'timeout' olabilir.
+    Dönüş: (durum, veri) -> durum 'ok' | 'error' | 'timeout' | 'cancelled' olabilir.
     """
+    if cancel_event is not None and cancel_event.is_set():
+        return "cancelled", None
+
     ctx = multiprocessing.get_context("spawn")
     out_queue: Any = ctx.Queue()
     proc = ctx.Process(target=_worker_wrapper, args=(fn, args, out_queue))
     proc.start()
-    proc.join(timeout=max(0.01, float(timeout_seconds)))
+
+    timeout_val = max(0.01, float(timeout_seconds))
+    if cancel_event is None:
+        proc.join(timeout=timeout_val)
+    else:
+        deadline = time.monotonic() + timeout_val
+        while proc.is_alive():
+            if cancel_event.is_set():
+                _terminate_process(proc)
+                out_queue.close()
+                out_queue.join_thread()
+                return "cancelled", None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            proc.join(timeout=min(0.1, remaining))
 
     if proc.is_alive():
-        proc.terminate()
-        proc.join(timeout=2.0)
-        if proc.is_alive():
-            proc.kill()
-            proc.join(timeout=2.0)
+        _terminate_process(proc)
         out_queue.close()
         out_queue.join_thread()
         return "timeout", None

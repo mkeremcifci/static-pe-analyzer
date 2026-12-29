@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -181,6 +182,7 @@ def run_yara_analysis(
     file_type: str = "other",
     rules_dir: Path | None = None,
     timeout_seconds: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
     """
     Verilen dosya üzerinde zaman aşımlı YARA taraması çalıştırır.
@@ -212,17 +214,38 @@ def run_yara_analysis(
         return [], {"status": "skipped", "rules_version": None, "duration_seconds": elapsed}, warnings
 
     rules_version = _detect_rules_version(target_rules_dir)
-    proc_status, payload = run_with_timeout(
-        _execute_yara_worker,
-        (
-            str(file_path),
-            str(target_rules_dir),
-            file_type,
-            max(1, int(timeout)),
-        ),
-        timeout,
-    )
+    if cancel_event is None:
+        proc_status, payload = run_with_timeout(
+            _execute_yara_worker,
+            (
+                str(file_path),
+                str(target_rules_dir),
+                file_type,
+                max(1, int(timeout)),
+            ),
+            timeout,
+        )
+    else:
+        proc_status, payload = run_with_timeout(
+            _execute_yara_worker,
+            (
+                str(file_path),
+                str(target_rules_dir),
+                file_type,
+                max(1, int(timeout)),
+            ),
+            timeout,
+            cancel_event=cancel_event,
+        )
     elapsed = round(time.monotonic() - start, 3)
+
+    if proc_status == "cancelled":
+        warnings.append("YARA taraması kullanıcı tarafından iptal edildi.")
+        return (
+            [],
+            {"status": "skipped", "rules_version": rules_version, "duration_seconds": elapsed},
+            warnings,
+        )
 
     if proc_status == "timeout":
         warnings.append(

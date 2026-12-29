@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -149,6 +150,7 @@ def run_capa_analysis(
     rules_dir: Path | None = None,
     sigs_dir: Path | None = None,
     timeout_seconds: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
     """
     Verilen PE dosyası üzerinde zaman aşımlı capa analizi çalıştırır.
@@ -183,17 +185,38 @@ def run_capa_analysis(
     rules_version = _detect_rules_version(target_rules_dir)
     sigs_arg = str(target_sigs_dir) if target_sigs_dir.is_dir() else None
 
-    proc_status, payload = run_with_timeout(
-        _execute_capa_worker,
-        (
-            str(file_path),
-            str(target_rules_dir),
-            sigs_arg,
-            MAX_CAPA_ADDRESSES_PER_MATCH,
-        ),
-        timeout,
-    )
+    if cancel_event is None:
+        proc_status, payload = run_with_timeout(
+            _execute_capa_worker,
+            (
+                str(file_path),
+                str(target_rules_dir),
+                sigs_arg,
+                MAX_CAPA_ADDRESSES_PER_MATCH,
+            ),
+            timeout,
+        )
+    else:
+        proc_status, payload = run_with_timeout(
+            _execute_capa_worker,
+            (
+                str(file_path),
+                str(target_rules_dir),
+                sigs_arg,
+                MAX_CAPA_ADDRESSES_PER_MATCH,
+            ),
+            timeout,
+            cancel_event=cancel_event,
+        )
     elapsed = round(time.monotonic() - start, 3)
+
+    if proc_status == "cancelled":
+        warnings.append("capa analizi kullanıcı tarafından iptal edildi.")
+        return (
+            [],
+            {"status": "skipped", "rules_version": rules_version, "duration_seconds": elapsed},
+            warnings,
+        )
 
     if proc_status == "timeout":
         warnings.append(

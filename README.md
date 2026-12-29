@@ -81,6 +81,20 @@ analyze path/to/file.exe --ai -o rapor.json
 analyze path/to/file.exe --ai --ai-model gemini-3.5-flash-lite -o rapor.json
 ```
 
+## Masaüstü Arayüzü (PySide6)
+
+Uygulamayı macOS üzerinde grafik arayüzle başlatmak için:
+
+```bash
+python -m ui.app
+# veya kurulum sonrası:
+pe-analyzer-ui
+```
+
+- Dosya seçebilir veya pencereye sürükleyip bırakabilirsiniz.
+- Analiz arka planda çalışır; aşama göstergesi ve iptal desteği bulunur.
+- Yapay zeka yorumu isteğe bağlıdır; API'ye veri gönderilmeden önce gönderilecek içerik gösterilerek onay alınır.
+
 ## Testleri Çalıştırma
 
 Testler çevrimdışıdır; internete ve `samples/` klasörüne bağımlı değildir:

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pefile
 
+from core._proc_utils import AnalysisCancelledError
 from core.ai_reporter import build_recommendation, evaluate_risk
 from core.capa_runner import run_capa_analysis
 from core.config import (
@@ -397,6 +399,18 @@ def _evaluate_packing_suspicion(
     }
 
 
+def _notify_progress(
+    progress_callback: Callable[[str], None] | None,
+    cancel_event: threading.Event | None,
+    message: str,
+) -> None:
+    """İptal durumunu kontrol eder ve varsa ilerleme geri çağırımını tetikler."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise AnalysisCancelledError("Analiz kullanıcı tarafından iptal edildi.")
+    if progress_callback is not None:
+        progress_callback(message)
+
+
 def analyze_pe_file(
     file_path: str | Path,
     *,
@@ -405,8 +419,15 @@ def analyze_pe_file(
     yara_rules_dir: str | Path | None = None,
     capa_timeout: float | None = None,
     yara_timeout: float | None = None,
+    progress_callback: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Verilen Windows PE dosyasını çalıştırmadan analiz eder ve JSON uyumlu sözlük döndürür."""
+    _notify_progress(
+        progress_callback,
+        cancel_event,
+        "Dosya okunuyor ve PE başlıkları ayrıştırılıyor...",
+    )
     path = Path(file_path)
     file_name = path.name or str(path)
     warnings: list[str] = []
@@ -513,6 +534,11 @@ def analyze_pe_file(
     finally:
         pe.close()
 
+    _notify_progress(
+        progress_callback,
+        cancel_event,
+        "String ve IOC çıkarımı yapılıyor...",
+    )
     strings_dict, string_limits, strings_clipped = _extract_strings_and_iocs(
         raw_bytes, warnings
     )
@@ -523,21 +549,39 @@ def analyze_pe_file(
             "Paketlenme şüphesi tespit edildi: " + " ".join(packing_suspicion["reasons"])
         )
 
+    _notify_progress(
+        progress_callback,
+        cancel_event,
+        "capa yetenek analizi yapılıyor (yaklaşık 90 sn sürebilir)...",
+    )
     capabilities, capa_tool, capa_warnings = run_capa_analysis(
         path,
         rules_dir=Path(capa_rules_dir) if capa_rules_dir is not None else None,
         sigs_dir=Path(capa_sigs_dir) if capa_sigs_dir is not None else None,
         timeout_seconds=capa_timeout,
+        cancel_event=cancel_event,
     )
     warnings.extend(capa_warnings)
 
+    _notify_progress(
+        progress_callback,
+        cancel_event,
+        "YARA kuralları taranıyor...",
+    )
     yara_matches, yara_tool, yara_warnings = run_yara_analysis(
         path,
         file_type=file_type,
         rules_dir=Path(yara_rules_dir) if yara_rules_dir is not None else None,
         timeout_seconds=yara_timeout,
+        cancel_event=cancel_event,
     )
     warnings.extend(yara_warnings)
+
+    _notify_progress(
+        progress_callback,
+        cancel_event,
+        "Risk değerlendirmesi hazırlanıyor...",
+    )
 
     tools_incomplete = capa_tool["status"] != "ok" or yara_tool["status"] != "ok"
     status = "partial" if (is_dotnet or strings_clipped or tools_incomplete) else "ok"

@@ -1,0 +1,351 @@
+"""PySide6 masaüstü arayüzü, iptal mekanizması ve güvenlik/kaçış testleri."""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication
+
+from core._proc_utils import AnalysisCancelledError, run_with_timeout
+from core.ai_reporter import prepare_ai_payload
+from core.config import MAX_AI_PAYLOAD_BYTES
+from ui.ai_consent_dialog import AIConsentDialog
+from ui.exporters import export_html, export_json, render_html_report
+from ui.main_window import MainWindow
+from ui.text_utils import set_plain_tooltip
+
+
+@pytest.fixture(scope="module")
+def qapp() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
+
+
+def _sleep_and_record_pid(pid_file: str, duration: float) -> str:
+    """Alt süreçte PID'yi dosyaya yazar ve uzun süre uyur (iptal testi için)."""
+    Path(pid_file).write_text(str(os.getpid()), encoding="utf-8")
+    time.sleep(duration)
+    return "done"
+
+
+def _sample_analysis_result() -> dict[str, Any]:
+    return {
+        "schema_version": "1.3.0",
+        "status": "ok",
+        "error": None,
+        "file": {
+            "name": "test_<script>alert(1)</script>.exe",
+            "size_bytes": 4096,
+            "md5": "0" * 32,
+            "sha256": "1" * 64,
+            "type": "EXE",
+        },
+        "pe": {
+            "architecture": "x64",
+            "compile_time_utc": "2024-01-01T00:00:00Z",
+            "compile_time_note": "Derlenme zamanı notu",
+            "subsystem": "WINDOWS_GUI",
+            "has_signature": False,
+            "signature_note": "İmza tablosu bulunamadı.",
+            "is_dotnet": False,
+            "analysis_scope": "full",
+            "packing_suspicion": {"suspected": False, "reasons": []},
+        },
+        "sections": [
+            {
+                "id": "SEC-001",
+                "name": ".text",
+                "virtual_size": 1024,
+                "raw_size": 1024,
+                "entropy": 6.1,
+                "permissions": ["R", "X"],
+            }
+        ],
+        "imports": [
+            {
+                "dll": "KERNEL32.dll",
+                "is_delayed": False,
+                "functions": [{"id": "IMP-001", "name": "CreateProcessW", "ordinal": None}],
+            }
+        ],
+        "exports": [],
+        "strings": {
+            "ascii": [
+                {
+                    "id": "STR-001",
+                    "value": "<a href='https://evil.example'>tikla</a>",
+                    "encoding": "ascii",
+                    "offset": "0x00000100",
+                    "truncated": False,
+                }
+            ],
+            "utf16": [],
+            "urls": [
+                {
+                    "id": "IOC-001",
+                    "value": "https://evil.example/payload",
+                    "string_id": "STR-001",
+                }
+            ],
+            "ips": [],
+            "registry_paths": [],
+            "file_paths": [],
+        },
+        "capabilities": [
+            {
+                "id": "CAPA-001",
+                "name": "create process",
+                "namespace": "host-interaction/process/create",
+                "scope": "function",
+                "mbc": [],
+                "attack": ["Execution::Command [T1059]"],
+                "matches_count": 1,
+                "addresses": ["0x00401000"],
+            }
+        ],
+        "yara_matches": [
+            {
+                "id": "YARA-001",
+                "rule": "SUSP_Test_Rule",
+                "namespace": "default",
+                "tags": ["test"],
+                "meta": {"description": "<b>Test</b>"},
+                "strings_matched": [],
+            }
+        ],
+        "tools": {
+            "capa": {"status": "ok", "rules_version": "v9.4.0", "duration_seconds": 1.0},
+            "yara": {"status": "ok", "rules_version": "abc123", "duration_seconds": 0.2},
+        },
+        "limits": {},
+        "warnings": ["Dosya uyarısı: <img src=x onerror=alert(1)>"],
+        "risk": "şüpheli",
+        "risk_reasons": [
+            {
+                "rule": "OTHER_YARA_MATCH",
+                "reason": "Şüpheli YARA eşleşmesi bulundu.",
+                "evidence_ids": ["YARA-001"],
+            }
+        ],
+        "recommendation": "Şüpheli göstergeler tespit edildi.",
+    }
+
+
+def test_core_does_not_import_ui() -> None:
+    core_dir = Path(__file__).resolve().parent.parent / "core"
+    for py_file in core_dir.glob("*.py"):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("ui"), f"{py_file} ui modülünü içe aktarıyor"
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert not mod.startswith("ui"), f"{py_file} ui modülünü içe aktarıyor"
+
+
+def test_subprocess_cancellation_terminates_child(tmp_path: Path) -> None:
+    pid_file = tmp_path / "child.pid"
+    cancel_event = threading.Event()
+
+    def _trigger_cancel() -> None:
+        deadline = time.monotonic() + 5.0
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        cancel_event.set()
+
+    canceller = threading.Thread(target=_trigger_cancel, daemon=True)
+    canceller.start()
+
+    started = time.monotonic()
+    status, payload = run_with_timeout(
+        _sleep_and_record_pid,
+        (str(pid_file), 30.0),
+        timeout_seconds=30.0,
+        cancel_event=cancel_event,
+    )
+    elapsed = time.monotonic() - started
+    canceller.join(timeout=2.0)
+
+    assert status == "cancelled"
+    assert payload is None
+    assert elapsed < 5.0
+    assert pid_file.exists()
+
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    # Alt süreç gerçekten sonlanmış olmalı
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
+def test_window_tabs_risk_and_evidence_click(qapp: QApplication, tmp_path: Path) -> None:
+    sample_file = tmp_path / "ornek.exe"
+    sample_file.write_bytes(b"MZ" + b"\x00" * 64)
+    fake_result = _sample_analysis_result()
+
+    window = MainWindow(analyze_fn=lambda *a, **kw: fake_result)
+    assert [window.tabs.tabText(i) for i in range(window.tabs.count())] == [
+        "Özet",
+        "Teknik detay",
+        "IOC'ler",
+        "Ham JSON",
+    ]
+
+    window.select_file(sample_file)
+    window._on_analysis_finished(window._analysis_run_id, fake_result)
+
+    assert "ŞÜPHELİ" in window.risk_badge.text()
+    assert window.risk_reasons_list.count() == 1
+    assert "OTHER_YARA_MATCH" in window.risk_reasons_list.item(0).text()
+
+    # Risk nedenine tıklayınca kanıt içeriği sağ panelde görünmeli
+    item = window.risk_reasons_list.item(0)
+    window._on_evidence_item_clicked(item)
+    evidence_text = window.evidence_panel.content_edit.toPlainText()
+    assert "[YARA-001]" in evidence_text
+    assert "SUSP_Test_Rule" in evidence_text
+    window.close()
+
+
+def test_narrative_verified_not_shown_as_dogrulandi(qapp: QApplication) -> None:
+    fake_result = _sample_analysis_result()
+    fake_result["ai_status"] = {
+        "status": "ok",
+        "model": "gemini-3.5-flash-lite",
+        "error": None,
+        "duration_seconds": 0.5,
+    }
+    fake_result["ai_report"] = {
+        "summary": "Özet metni",
+        "likely_purpose": "Amaç metni",
+        "findings": [
+            {
+                "claim": "Süreç oluşturma yeteneği mevcut.",
+                "evidence_ids": ["CAPA-001"],
+                "confidence": "orta",
+            }
+        ],
+        "unknowns": [],
+        "validation": {"narrative_verified": True, "removed_findings": []},
+    }
+
+    window = MainWindow()
+    window._current_result = fake_result
+    window._populate_result(fake_result)
+
+    assert "doğrulandı" not in window.ai_validation_label.text().lower()
+    assert "kanıtlamaz" in window.ai_validation_label.text().lower()
+    assert "yanlış" in window.ai_disclaimer_label.text().lower()
+
+    # AI bulgusuna tıklayınca CAPA-001 kanıtı görünmeli
+    ai_item = window.ai_findings_list.item(0)
+    window._on_evidence_item_clicked(ai_item)
+    assert "[CAPA-001]" in window.evidence_panel.content_edit.toPlainText()
+    assert "create process" in window.evidence_panel.content_edit.toPlainText()
+    window.close()
+
+
+def test_stale_analysis_and_ai_results_ignored_on_new_file_or_cancel(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    file_a = tmp_path / "a.exe"
+    file_b = tmp_path / "b.exe"
+    file_a.write_bytes(b"MZ")
+    file_b.write_bytes(b"MZ")
+
+    result_a = _sample_analysis_result()
+    result_a["file"]["name"] = "a.exe"
+
+    window = MainWindow()
+    window.select_file(file_a)
+    old_analysis_id = window._analysis_run_id
+
+    # Yeni dosya seçilince eski analiz sonucu ekrana yazılmamalı
+    window.select_file(file_b)
+    window._on_analysis_finished(old_analysis_id, result_a)
+    assert window._current_result is None
+    assert window.raw_json_edit.toPlainText() == ""
+
+    # İptal edilince de eski analiz sonucu ve eski AI sonucu yazılmamalı
+    window._current_result = result_a
+    old_ai_id = window._ai_run_id
+    window.select_file(file_b)
+    window._on_ai_finished(
+        old_ai_id,
+        {"status": "ok", "model": "m", "error": None, "duration_seconds": 0.1},
+        {"summary": "ESKİ AI", "likely_purpose": "-", "findings": [], "unknowns": [], "validation": {"narrative_verified": True, "removed_findings": []}},
+        [],
+    )
+    assert window._current_result is None
+    assert window.ai_summary_edit.toPlainText() == ""
+    window.close()
+
+
+def test_consent_dialog_shows_exact_payload_and_works_without_api_key(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr("ui.ai_consent_dialog.load_dotenv", lambda **kw: False)
+    fake_result = _sample_analysis_result()
+    expected_payload, _ = prepare_ai_payload(fake_result, max_payload_bytes=MAX_AI_PAYLOAD_BYTES)
+
+    dialog = AIConsentDialog(fake_result, max_payload_bytes=MAX_AI_PAYLOAD_BYTES)
+    assert dialog.dry_run_data["contents_payload"] == expected_payload
+    assert json.loads(dialog.payload_edit.toPlainText()) == expected_payload
+    assert dialog.api_key_present is False
+    assert dialog.approve_button.isEnabled() is False
+    dialog.close()
+
+
+def test_plain_text_labels_tooltips_and_escaped_html_export(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    fake_result = _sample_analysis_result()
+    window = MainWindow()
+    window._current_result = fake_result
+    window._populate_result(fake_result)
+
+    assert window.file_meta_label.textFormat() == Qt.TextFormat.PlainText
+    assert window.file_meta_label.openExternalLinks() is False
+    assert window.recommendation_label.textFormat() == Qt.TextFormat.PlainText
+
+    set_plain_tooltip(window.ai_btn, "<a href='https://evil.example'>link</a>")
+    assert "<a href" not in window.ai_btn.toolTip()
+    assert "&lt;a href" in window.ai_btn.toolTip()
+
+    html_out = render_html_report(fake_result)
+    assert "<script>alert(1)</script>" not in html_out
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
+    assert "<a " not in html_out
+
+    json_path = tmp_path / "rapor.json"
+    html_path = tmp_path / "rapor.html"
+    export_json(fake_result, json_path)
+    export_html(fake_result, html_path)
+    assert json.loads(json_path.read_text(encoding="utf-8"))["file"]["name"] == fake_result["file"]["name"]
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_path.read_text(encoding="utf-8")
+    window.close()
+
+
+def test_analyze_pe_file_raises_when_already_cancelled(tmp_path: Path) -> None:
+    from core.pe_analyzer import analyze_pe_file
+
+    sample = tmp_path / "x.exe"
+    sample.write_bytes(b"MZ")
+    ev = threading.Event()
+    ev.set()
+
+    with pytest.raises(AnalysisCancelledError):
+        analyze_pe_file(sample, cancel_event=ev)

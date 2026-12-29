@@ -13,13 +13,15 @@ dependencies = [
     "yara-python==4.5.4",
     "google-genai==3.12.0",
     "python-dotenv==1.2.5",
+    "PySide6==6.12.1",
 ]
 
 [project.scripts]
 analyze = "core.cli:analyze_entrypoint"
+pe-analyzer-ui = "ui.app:main"
 
 [tool.setuptools]
-packages = ["core"]
+packages = ["core", "ui"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
