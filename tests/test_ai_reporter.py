@@ -27,7 +27,7 @@ from core.cli import main as cli_main
 
 def _sample_analysis_result() -> dict[str, Any]:
     res: dict[str, Any] = {
-        "schema_version": "1.3.0",
+        "schema_version": "1.4.0",
         "status": "ok",
         "error": None,
         "file": {
@@ -45,8 +45,25 @@ def _sample_analysis_result() -> dict[str, Any]:
             "has_signature": False,
             "signature_note": "İmza yok",
             "is_dotnet": False,
+            "is_dotnet_apphost": False,
+            "dotnet_apphost_target": None,
             "analysis_scope": "full",
             "packing_suspicion": {"suspected": False, "reasons": []},
+            "overlay": {
+                "present": False,
+                "offset": None,
+                "size_bytes": 0,
+                "ratio": 0.0,
+                "entropy": None,
+                "significant": False,
+            },
+            "compressed_resources": {
+                "present": False,
+                "total_size_bytes": 0,
+                "ratio": 0.0,
+                "significant": False,
+                "entries": [],
+            },
         },
         "sections": [
             {
@@ -343,7 +360,7 @@ def test_cli_without_ai_does_not_call_gemini_and_dry_run_works_without_key(
     assert called is False
     out_plain = json.loads(capsys.readouterr().out)
     assert "ai_report" not in out_plain
-    assert out_plain["schema_version"] == "1.3.0"
+    assert out_plain["schema_version"] == "1.4.0"
     assert out_plain["risk"] in ("düşük", "şüpheli", "yüksek", "belirlenemedi")
     assert isinstance(out_plain["risk_reasons"], list)
     assert isinstance(out_plain["recommendation"], str)

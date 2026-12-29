@@ -70,7 +70,7 @@ python -m core.cli analyze path/to/file.exe \
 
 Yapay zeka yorumu yalnızca `--ai` bayrağı verildiğinde çalışır; dosya ikilisi ve dosya adı API'ye gönderilmez, yalnızca maskelenmiş ve boyut sınırına göre küçültülmüş analiz JSON'u gönderilir. API anahtarı `GEMINI_API_KEY` ortam değişkeninden veya proje kökündeki `.env` dosyasından okunur.
 
-> **Not (İlk Taslak Risk Kuralları):** Risk seviyesi (`yüksek`, `şüpheli`, `belirlenemedi`, `düşük`) ve öneri (`recommendation`) yapay zeka tarafından değil, `core/config.py` içindeki sabit kurallarla belirlenir; yapay zeka yalnızca kanıtları açıklar. Bu YARA/capa risk eşikleri ilk taslaktır ve henüz az sayıda örnekle denenmiştir.
+> **Not (İlk Taslak Risk Kuralları):** Risk seviyesi (`yüksek`, `şüpheli`, `belirlenemedi`, `düşük`) ve öneri (`recommendation`) yapay zeka tarafından değil, `core/config.py` içindeki sabit kurallarla belirlenir; yapay zeka yalnızca kanıtları açıklar. Bu YARA/capa risk eşikleri ile büyük overlay (`>= %50` ve `>= 256 KB`) ve sıkıştırılmış kaynak (`>= %50`, girdi `>= 256 KB` ve entropi `>= 7.0`) eşikleri ilk taslaktır; az sayıda temiz dosyaya göre seçilmiştir ve farklı dosyalarda aşılabilir veya yeniden ayarlama gerektirebilir.
 
 ```bash
 # Gönderilecek sistem talimatını, veriyi ve küçültme özetini API çağrısı yapmadan gör:

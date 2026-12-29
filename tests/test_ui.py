@@ -48,7 +48,7 @@ def _sleep_and_record_pid(pid_file: str, duration: float) -> str:
 
 def _sample_analysis_result() -> dict[str, Any]:
     return {
-        "schema_version": "1.3.0",
+        "schema_version": "1.4.0",
         "status": "ok",
         "error": None,
         "file": {
@@ -66,8 +66,25 @@ def _sample_analysis_result() -> dict[str, Any]:
             "has_signature": False,
             "signature_note": "İmza tablosu bulunamadı.",
             "is_dotnet": False,
+            "is_dotnet_apphost": False,
+            "dotnet_apphost_target": None,
             "analysis_scope": "full",
             "packing_suspicion": {"suspected": False, "reasons": []},
+            "overlay": {
+                "present": False,
+                "offset": None,
+                "size_bytes": 0,
+                "ratio": 0.0,
+                "entropy": None,
+                "significant": False,
+            },
+            "compressed_resources": {
+                "present": False,
+                "total_size_bytes": 0,
+                "ratio": 0.0,
+                "significant": False,
+                "entries": [],
+            },
         },
         "sections": [
             {
@@ -507,3 +524,42 @@ def test_empty_capa_and_yara_status_messages(qapp: QApplication) -> None:
     assert "Tarama yapılamadı (skipped):" in window.capa_empty_label.text()
     assert "Tarama yapılamadı (skipped):" in window.yara_empty_label.text()
     window.close()
+
+
+def test_html_report_and_ai_payload_include_overlay_resources_and_apphost() -> None:
+    sample = _sample_analysis_result()
+    sample["pe"]["is_dotnet_apphost"] = True
+    sample["pe"]["dotnet_apphost_target"] = "ILSpy.dll"
+    sample["pe"]["analysis_scope"] = "limited"
+    sample["pe"]["overlay"] = {
+        "present": True,
+        "offset": 1024,
+        "size_bytes": 500000,
+        "ratio": 0.95,
+        "entropy": 7.99,
+        "significant": True,
+    }
+    sample["pe"]["compressed_resources"] = {
+        "present": True,
+        "total_size_bytes": 300000,
+        "ratio": 0.60,
+        "significant": True,
+        "entries": [{"path": "10/101", "size_bytes": 300000, "ratio": 0.60, "entropy": 7.85}],
+    }
+    sample["warnings"] = [
+        ".NET başlatıcısı (apphost) tespit edildi (hedef: ILSpy.dll).",
+        "Dosyanın önemli bir bölümü PE overlay alanında yer alıyor.",
+    ]
+
+    html_out = render_html_report(sample)
+    assert "ILSpy.dll" in html_out
+    assert "500000 bayt" in html_out
+    assert "300000 bayt" in html_out
+    assert "PE overlay alanında yer alıyor" in html_out
+
+    payload, _ = prepare_ai_payload(sample)
+    assert payload["pe"]["is_dotnet_apphost"] is True
+    assert payload["pe"]["dotnet_apphost_target"] == "ILSpy.dll"
+    assert payload["pe"]["overlay"]["significant"] is True
+    assert payload["pe"]["compressed_resources"]["significant"] is True
+    assert any("PE overlay" in w for w in payload["warnings"])

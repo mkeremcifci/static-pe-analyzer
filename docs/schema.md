@@ -1,4 +1,4 @@
-# PE Analiz Çıktısı JSON Şeması (`schema_version: "1.3.0"`)
+# PE Analiz Çıktısı JSON Şeması (`schema_version: "1.4.0"`)
 
 Bu belge, `core.pe_analyzer` ve `analyze <dosya>` komut satırı aracının ürettiği JSON çıktısının resmi şemasını tanımlar.
 
@@ -6,7 +6,7 @@ Bu belge, `core.pe_analyzer` ve `analyze <dosya>` komut satırı aracının üre
 
 | Alan | Tür | Açıklama |
 | :--- | :--- | :--- |
-| `schema_version` | `string` | Şema sürümü (`"1.3.0"`). |
+| `schema_version` | `string` | Şema sürümü (`"1.4.0"`). |
 | `status` | `string` | `"ok"` \| `"partial"` \| `"error"` (Aşağıdaki kurallara göre atanır). |
 | `error` | `object \| null` | Hata durumunda `{"code": string, "message": string}`, aksi halde `null`. |
 | `file` | `object` | Dosya kimlik ve özet bilgileri. |
@@ -28,7 +28,7 @@ Bu belge, `core.pe_analyzer` ve `analyze <dosya>` komut satırı aracının üre
 
 ### `status` Değer Kuralları
 - `"ok"`: PE analizi, `capa` ve `yara` taramaları eksiksiz tamamlandı (`tools.capa.status == "ok"` ve `tools.yara.status == "ok"`), `.NET` sınırlaması veya string liste kırpılması yok.
-- `"partial"`: Analiz tamamlandı ancak kapsam sınırlı (`.NET` CLR dosyası tespit edildiğinde `analysis_scope = "limited"`), string listelerinden en az biri kırpıldı **veya** `capa` / `yara` araçlarından en az biri `"skipped"`, `"error"` veya `"timeout"` durumundaysa (kural klasörü yoksa/boşsa, araç hata verirse veya süre aşılırsa).
+- `"partial"`: Analiz tamamlandı ancak kapsam sınırlı (`.NET` CLR veya `.NET` apphost dosyası tespit edildiğinde `analysis_scope = "limited"`, büyük overlay veya büyük yüksek entropili kaynak verisi saptandığında), string listelerinden en az biri kırpıldı **veya** `capa` / `yara` araçlarından en az biri `"skipped"`, `"error"` veya `"timeout"` durumundaysa (kural klasörü yoksa/boşsa, araç hata verirse veya süre aşılırsa).
 - `"error"`: Dosya bulunamadı, okunamadı, `50 MB` boyut sınırını aştı, boş (0 byte), PE formatında değil veya PE başlığı bozuk.
 
 ---
@@ -58,18 +58,39 @@ Bu belge, `core.pe_analyzer` ve `analyze <dosya>` komut satırı aracının üre
   "has_signature": true,
   "signature_note": "İmza tablosu (Security Directory) mevcut; kriptografik doğrulama yapılmadı.",
   "is_dotnet": false,
+  "is_dotnet_apphost": false,
+  "dotnet_apphost_target": null,
   "analysis_scope": "full",
   "packing_suspicion": {
     "suspected": false,
     "reasons": []
+  },
+  "overlay": {
+    "present": false,
+    "offset": null,
+    "size_bytes": 0,
+    "ratio": 0.0,
+    "entropy": null,
+    "significant": false
+  },
+  "compressed_resources": {
+    "present": false,
+    "total_size_bytes": 0,
+    "ratio": 0.0,
+    "significant": false,
+    "entries": []
   }
 }
 ```
 - `compile_time_utc`: ISO-8601 UTC string veya geçersiz/sıfır ise `null`. Sahte olabileceği için kesin bilgi sayılmaz.
 - `has_signature`: Yalnızca `IMAGE_DIRECTORY_ENTRY_SECURITY` girişinin varlığını belirtir; imzanın geçerli veya güvenilir olduğunu göstermez.
 - `is_dotnet`: CLR (.NET) başlığı (`IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR`) varsa `true`.
-- `analysis_scope`: `"full"` | `"limited"`. `.NET` dosyalarında `"limited"` olur ve `warnings` listesine uyarı eklenir.
+- `is_dotnet_apphost`: CLR başlığı olmayıp `hostfxr` / apphost işaretçileri taşıyan yerel .NET başlatıcısı ise `true`.
+- `dotnet_apphost_target`: Tespit edilebilen hedef yönetilen derleme adı (ör. `"ILSpy.dll"`) veya `null`.
+- `analysis_scope`: `"full"` | `"limited"`. `.NET` CLR veya `.NET` apphost dosyalarında `"limited"` olur ve `warnings` listesine uyarı eklenir.
 - `packing_suspicion`: Çalıştırılabilir (`X` izinli) bölümlerde yüksek entropi (`>= 7.0`) veya çok az import fonksiyonu (`<= 5`, `.NET` hariç) varsa `suspected: true` ve Türkçe nedenler listesi döner.
+- `overlay`: PE overlay alanının (Authenticode Security Directory hariç) başlangıç ofseti, boyutu, dosya boyutuna oranı, entropisi ve `significant` (`ratio >= 0.50` ve `size_bytes >= 262144`) bayrağı.
+- `compressed_resources`: Kaynak (`.rsrc`) bölümünde `>= 262144` bayt ve `entropy >= 7.0` olan girdilerin listesi, toplam boyutu, oranı ve `significant` (`ratio >= 0.50`) bayrağı.
 
 ### 3. `sections`
 ```json
@@ -296,7 +317,7 @@ Her analiz çıktısında (yerel analizde, hata durumunda ve `--ai` ile) kod tar
 ### 13. Hata Durumu Örneği (PE Olmayan / Bozuk Dosya)
 ```json
 {
-  "schema_version": "1.3.0",
+  "schema_version": "1.4.0",
   "status": "error",
   "error": {
     "code": "INVALID_PE",

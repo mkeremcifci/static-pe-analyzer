@@ -353,3 +353,111 @@ def test_cli_entrypoints(tmp_path: Path) -> None:
     assert proc2.returncode == 0
     data2 = json.loads(proc2.stdout)
     assert data2["status"] == "ok"
+
+
+def test_large_overlay_marks_partial_and_undetermined(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("core.pe_analyzer.OVERLAY_SIGNIFICANT_MIN_BYTES", 2048)
+    monkeypatch.setattr("core.pe_analyzer.OVERLAY_SIGNIFICANT_RATIO", 0.50)
+    monkeypatch.setattr("core.pe_analyzer.PACKING_MIN_IMPORT_COUNT", -1)
+
+    base_pe = _build_minimal_pe()
+    overlay_payload = bytes((i * 73) % 256 for i in range(4096))
+    pe_path = tmp_path / "installer_like.exe"
+    pe_path.write_bytes(base_pe + overlay_payload)
+
+    res = analyze_pe_file(pe_path)
+
+    overlay = res["pe"]["overlay"]
+    assert overlay["present"] is True
+    assert overlay["size_bytes"] == 4096
+    assert overlay["ratio"] > 0.50
+    assert overlay["significant"] is True
+    assert res["status"] == "partial"
+    assert res["risk"] == "belirlenemedi"
+    assert any(r["rule"] == "UNSCANNED_OVERLAY" for r in res["risk_reasons"])
+    assert any("yara ham dosyayı tarar" in w.lower() for w in res["warnings"])
+
+
+def test_security_directory_excluded_from_overlay(tmp_path: Path) -> None:
+    import pefile
+
+    base_pe = bytearray(_build_minimal_pe(has_security_dir=False))
+    sig_offset = len(base_pe)
+    sig_blob = bytes((i * 37) % 256 for i in range(8192))
+    pe_tmp = pefile.PE(data=bytes(base_pe), fast_load=True)
+    sec_entry_offset = pe_tmp.OPTIONAL_HEADER.DATA_DIRECTORY[4].__file_offset__
+    pe_tmp.close()
+    struct.pack_into("<II", base_pe, sec_entry_offset, sig_offset, len(sig_blob))
+
+    pe_path = tmp_path / "signed_only.exe"
+    pe_path.write_bytes(bytes(base_pe) + sig_blob)
+
+    res = analyze_pe_file(pe_path)
+
+    assert res["pe"]["has_signature"] is True
+    assert res["pe"]["overlay"]["present"] is False
+    assert res["pe"]["overlay"]["size_bytes"] == 0
+    assert res["pe"]["overlay"]["significant"] is False
+
+
+def test_dotnet_apphost_detection_marks_limited_and_undetermined(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("core.pe_analyzer.PACKING_MIN_IMPORT_COUNT", -1)
+    marker_payload = b"hostfxr.dll\x00Microsoft.NETCore.App\x00MyApp.dll\x00"
+    pe_path = tmp_path / "MyApp.exe"
+    pe_path.write_bytes(_build_minimal_pe(payload=marker_payload))
+
+    res = analyze_pe_file(pe_path)
+
+    assert res["pe"]["is_dotnet"] is False
+    assert res["pe"]["is_dotnet_apphost"] is True
+    assert res["pe"]["dotnet_apphost_target"] == "MyApp.dll"
+    assert res["pe"]["analysis_scope"] == "limited"
+    assert res["status"] == "partial"
+    assert res["risk"] == "belirlenemedi"
+    assert any(r["rule"] == "INCOMPLETE_ANALYSIS" for r in res["risk_reasons"])
+    assert any("apphost" in w.lower() for w in res["warnings"])
+
+
+def test_compressed_resource_and_risk_priority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from core.ai_reporter import evaluate_risk
+
+    fake_res = {
+        "schema_version": "1.4.0",
+        "status": "partial",
+        "file": {"name": "res_test.exe", "size_bytes": 1000, "type": "EXE"},
+        "pe": {
+            "is_dotnet": False,
+            "is_dotnet_apphost": False,
+            "analysis_scope": "full",
+            "packing_suspicion": {"suspected": False, "reasons": []},
+            "overlay": {"present": False, "size_bytes": 0, "ratio": 0.0, "significant": False},
+            "compressed_resources": {
+                "present": True,
+                "total_size_bytes": 700,
+                "ratio": 0.70,
+                "significant": True,
+                "entries": [{"path": "10/101", "size_bytes": 700, "ratio": 0.70, "entropy": 7.9}],
+            },
+        },
+        "capabilities": [],
+        "yara_matches": [],
+        "tools": {"capa": {"status": "ok"}, "yara": {"status": "ok"}},
+    }
+    risk, reasons = evaluate_risk(fake_res)
+    assert risk == "belirlenemedi"
+    assert any(r["rule"] == "UNSCANNED_COMPRESSED_RESOURCE" for r in reasons)
+
+    # yüksek ve şüpheli kuralları önceliğini korur
+    fake_res["pe"]["packing_suspicion"] = {"suspected": True, "reasons": ["Yüksek entropi"]}
+    risk_susp, _ = evaluate_risk(fake_res)
+    assert risk_susp == "şüpheli"
+
+    fake_res["yara_matches"] = [{"id": "YARA-001", "rule": "MAL_Test", "tags": [], "meta": {}}]
+    risk_high, _ = evaluate_risk(fake_res)
+    assert risk_high == "yüksek"

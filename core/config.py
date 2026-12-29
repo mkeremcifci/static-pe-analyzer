@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-SCHEMA_VERSION = "1.3.0"
+SCHEMA_VERSION = "1.4.0"
 
 # Yapay zeka raporlama ayarları
 DEFAULT_AI_MODEL = os.environ.get("AI_MODEL", "gemini-3.5-flash-lite")
@@ -82,6 +82,13 @@ MAX_YARA_DATA_PREVIEW_LENGTH = 80
 # Paketlenme şüphesi eşikleri
 PACKING_ENTROPY_THRESHOLD = 7.0
 PACKING_MIN_IMPORT_COUNT = 5
+
+# Büyük overlay ve sıkıştırılmış kaynak eşikleri (az sayıda temiz örneğe göre seçilmiştir)
+OVERLAY_SIGNIFICANT_RATIO = 0.50
+OVERLAY_SIGNIFICANT_MIN_BYTES = 262_144
+RESOURCE_COMPRESSED_MIN_BYTES = 262_144
+RESOURCE_COMPRESSED_ENTROPY_THRESHOLD = 7.0
+RESOURCE_COMPRESSED_SIGNIFICANT_RATIO = 0.50
 
 # Maksimum dosya boyutu: 50 MB
 MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024

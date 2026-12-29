@@ -162,7 +162,13 @@ def render_html_report(analysis_result: dict[str, Any]) -> str:
      <strong>SHA-256:</strong> <code>{_esc(file_info.get('sha256'))}</code></p>
   <p><strong>Analiz Durumu:</strong> {_esc(analysis_result.get('status'))} |
      <strong>Mimari:</strong> {_esc(pe_info.get('architecture'))} |
-     <strong>Alt Sistem:</strong> {_esc(pe_info.get('subsystem'))}</p>
+     <strong>Alt Sistem:</strong> {_esc(pe_info.get('subsystem'))} |
+     <strong>Kapsam:</strong> {_esc(pe_info.get('analysis_scope'))}</p>
+  <p><strong>.NET (CLR):</strong> {'Evet' if pe_info.get('is_dotnet') else 'Hayır'} |
+     <strong>.NET Başlatıcısı (Apphost):</strong> {_esc(f"Evet (hedef: {pe_info.get('dotnet_apphost_target')})" if pe_info.get('is_dotnet_apphost') and pe_info.get('dotnet_apphost_target') else ('Evet' if pe_info.get('is_dotnet_apphost') else 'Hayır'))} |
+     <strong>Paketlenme Şüphesi:</strong> {'Evet' if (pe_info.get('packing_suspicion') or {}).get('suspected') else 'Hayır'}</p>
+  <p><strong>Overlay:</strong> {_esc(f"{(pe_info.get('overlay') or {}).get('size_bytes', 0)} bayt (%{float((pe_info.get('overlay') or {}).get('ratio', 0.0)) * 100:.2f}, entropi: {(pe_info.get('overlay') or {}).get('entropy')})" if (pe_info.get('overlay') or {}).get('present') else 'Yok (0 bayt)')} |
+     <strong>Sıkıştırılmış Kaynaklar (.rsrc):</strong> {_esc(f"{(pe_info.get('compressed_resources') or {}).get('total_size_bytes', 0)} bayt (%{float((pe_info.get('compressed_resources') or {}).get('ratio', 0.0)) * 100:.2f})" if (pe_info.get('compressed_resources') or {}).get('present') else 'Yok')}</p>
   <p><strong>capa:</strong> {_esc((tools_info.get('capa') or {}).get('status'))} |
      <strong>YARA:</strong> {_esc((tools_info.get('yara') or {}).get('status'))}</p>
 

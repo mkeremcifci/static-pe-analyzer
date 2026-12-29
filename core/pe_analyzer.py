@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import threading
 from datetime import datetime, timezone
@@ -21,8 +22,13 @@ from core.config import (
     MAX_STRING_LENGTH,
     MAX_UTF16_STRINGS,
     MIN_STRING_LENGTH,
+    OVERLAY_SIGNIFICANT_MIN_BYTES,
+    OVERLAY_SIGNIFICANT_RATIO,
     PACKING_ENTROPY_THRESHOLD,
     PACKING_MIN_IMPORT_COUNT,
+    RESOURCE_COMPRESSED_ENTROPY_THRESHOLD,
+    RESOURCE_COMPRESSED_MIN_BYTES,
+    RESOURCE_COMPRESSED_SIGNIFICANT_RATIO,
     SCHEMA_VERSION,
 )
 from core.yara_runner import run_yara_analysis
@@ -374,6 +380,149 @@ def _extract_strings_and_iocs(
     return strings_dict, string_limits, (ascii_truncated or utf16_truncated)
 
 
+def _calculate_entropy(data: bytes) -> float:
+    """Verilen bayt dizisinin Shannon entropisini (0.0 - 8.0) hesaplar."""
+    if not data:
+        return 0.0
+    counts = [0] * 256
+    for byte in data:
+        counts[byte] += 1
+    total = len(data)
+    entropy = 0.0
+    for count in counts:
+        if count:
+            prob = count / total
+            entropy -= prob * math.log2(prob)
+    return entropy
+
+
+def _analyze_overlay(pe: pefile.PE, raw_bytes: bytes) -> dict[str, Any]:
+    """PE overlay alanını Authenticode imza tablosunu (Security Directory) hariç tutarak ölçer."""
+    empty = {
+        "present": False,
+        "offset": None,
+        "size_bytes": 0,
+        "ratio": 0.0,
+        "entropy": None,
+        "significant": False,
+    }
+    file_size = len(raw_bytes)
+    if file_size == 0:
+        return empty
+
+    ov_offset = pe.get_overlay_data_start_offset()
+    if ov_offset is None or ov_offset >= file_size:
+        return empty
+
+    sec_idx = pefile.DIRECTORY_ENTRY.get("IMAGE_DIRECTORY_ENTRY_SECURITY")
+    sec_start = sec_end = 0
+    if sec_idx is not None and hasattr(pe, "OPTIONAL_HEADER"):
+        data_dir = pe.OPTIONAL_HEADER.DATA_DIRECTORY
+        if sec_idx < len(data_dir):
+            sec_entry = data_dir[sec_idx]
+            if sec_entry.VirtualAddress and sec_entry.Size:
+                sec_start = int(sec_entry.VirtualAddress)
+                sec_end = sec_start + int(sec_entry.Size)
+
+    if sec_end > sec_start:
+        cut_start = max(ov_offset, sec_start)
+        cut_end = min(file_size, sec_end)
+        if cut_end > cut_start:
+            effective_bytes = raw_bytes[ov_offset:cut_start] + raw_bytes[cut_end:]
+        else:
+            effective_bytes = raw_bytes[ov_offset:]
+    else:
+        effective_bytes = raw_bytes[ov_offset:]
+
+    eff_size = len(effective_bytes)
+    if eff_size == 0:
+        return empty
+
+    ratio = round(eff_size / file_size, 4)
+    entropy = round(_calculate_entropy(effective_bytes), 4)
+    significant = ratio >= OVERLAY_SIGNIFICANT_RATIO and eff_size >= OVERLAY_SIGNIFICANT_MIN_BYTES
+    return {
+        "present": True,
+        "offset": int(ov_offset),
+        "size_bytes": eff_size,
+        "ratio": ratio,
+        "entropy": entropy,
+        "significant": significant,
+    }
+
+
+def _analyze_compressed_resources(pe: pefile.PE, file_size: int) -> dict[str, Any]:
+    """Kaynak (.rsrc) bölümündeki büyük ve yüksek entropili sıkıştırılmış verileri tespit eder."""
+    entries: list[dict[str, Any]] = []
+    total_size = 0
+
+    if file_size > 0 and hasattr(pe, "DIRECTORY_ENTRY_RESOURCE"):
+        def _walk(node: Any, path: str = "") -> None:
+            nonlocal total_size
+            if hasattr(node, "directory"):
+                for entry in node.directory.entries:
+                    name = str(entry.name) if entry.name else str(entry.struct.Id)
+                    _walk(entry, f"{path}/{name}" if path else name)
+            elif hasattr(node, "data"):
+                sz = int(node.data.struct.Size)
+                rva = int(node.data.struct.OffsetToData)
+                if sz < RESOURCE_COMPRESSED_MIN_BYTES:
+                    return
+                try:
+                    chunk = pe.get_data(rva, sz)
+                except pefile.PEFormatError:
+                    return
+                ent = round(_calculate_entropy(chunk), 4)
+                if ent >= RESOURCE_COMPRESSED_ENTROPY_THRESHOLD:
+                    total_size += sz
+                    entries.append(
+                        {
+                            "path": path or "unknown",
+                            "size_bytes": sz,
+                            "ratio": round(sz / file_size, 4),
+                            "entropy": ent,
+                        }
+                    )
+
+        _walk(pe.DIRECTORY_ENTRY_RESOURCE)
+
+    total_ratio = round(total_size / file_size, 4) if file_size > 0 else 0.0
+    significant = bool(entries) and total_ratio >= RESOURCE_COMPRESSED_SIGNIFICANT_RATIO
+    return {
+        "present": bool(entries),
+        "total_size_bytes": total_size,
+        "ratio": total_ratio,
+        "significant": significant,
+        "entries": entries,
+    }
+
+
+def _detect_dotnet_apphost(
+    raw_bytes: bytes,
+    is_dotnet: bool,
+    file_name: str,
+) -> tuple[bool, str | None]:
+    """CLR başlığı olmayan yerel .NET başlatıcısını (apphost) tespit eder."""
+    if is_dotnet:
+        return False, None
+
+    has_hostfxr = b"hostfxr" in raw_bytes
+    has_apphost_marker = (
+        b"Microsoft.NETCore.App" in raw_bytes
+        or b"COREHOST" in raw_bytes
+        or b"apphost" in raw_bytes.lower()
+    )
+    if not (has_hostfxr and has_apphost_marker):
+        return False, None
+
+    stem = Path(file_name).stem
+    if stem:
+        candidate = f"{stem}.dll"
+        if candidate.encode("utf-8", errors="ignore").lower() in raw_bytes.lower():
+            return True, candidate
+    return True, None
+
+
 def _evaluate_packing_suspicion(
     sections: list[dict[str, Any]],
     total_import_funcs: int,
@@ -522,10 +671,40 @@ def analyze_pe_file(
             )
 
         is_dotnet = _has_directory_entry(pe, "IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR")
-        analysis_scope = "limited" if is_dotnet else "full"
+        is_dotnet_apphost, dotnet_apphost_target = _detect_dotnet_apphost(
+            raw_bytes, is_dotnet, file_name
+        )
+        analysis_scope = "limited" if (is_dotnet or is_dotnet_apphost) else "full"
         if is_dotnet:
             warnings.append(
                 ".NET (CLR) dosyası tespit edildi; yalnızca sınırlı analiz yapıldı."
+            )
+        elif is_dotnet_apphost:
+            if dotnet_apphost_target:
+                warnings.append(
+                    f".NET başlatıcısı (apphost) tespit edildi (hedef: {dotnet_apphost_target}); "
+                    "asıl yönetilen kod hedef dosyada yer aldığından yalnızca sınırlı analiz yapıldı."
+                )
+            else:
+                warnings.append(
+                    ".NET başlatıcısı (apphost) tespit edildi; "
+                    "asıl yönetilen kod ayrı bir .NET derlemesinde yer aldığından yalnızca sınırlı analiz yapıldı."
+                )
+
+        overlay_info = _analyze_overlay(pe, raw_bytes)
+        if overlay_info["significant"]:
+            warnings.append(
+                f"Dosyanın önemli bir bölümü (%{overlay_info['ratio'] * 100:.2f}, "
+                f"{overlay_info['size_bytes']} bayt) PE overlay alanında yer alıyor; "
+                "YARA ham dosyayı tarar ancak sıkıştırılmış/gömülü içeriğin içi açılıp incelenmez."
+            )
+
+        compressed_resources = _analyze_compressed_resources(pe, size_bytes)
+        if compressed_resources["significant"]:
+            warnings.append(
+                f"Kaynak (.rsrc) bölümünde büyük yüksek entropili veri "
+                f"(%{compressed_resources['ratio'] * 100:.2f}, {compressed_resources['total_size_bytes']} bayt) "
+                "tespit edildi; YARA ham dosyayı tarar ancak sıkıştırılmış içeriğin içi açılıp incelenmez."
             )
 
         sections = _extract_sections(pe)
@@ -584,7 +763,14 @@ def analyze_pe_file(
     )
 
     tools_incomplete = capa_tool["status"] != "ok" or yara_tool["status"] != "ok"
-    status = "partial" if (is_dotnet or strings_clipped or tools_incomplete) else "ok"
+    unscanned_content = (
+        overlay_info["significant"] or compressed_resources["significant"]
+    )
+    status = (
+        "partial"
+        if (is_dotnet or is_dotnet_apphost or unscanned_content or strings_clipped or tools_incomplete)
+        else "ok"
+    )
 
     limits = {
         "max_file_size_bytes": MAX_FILE_SIZE_BYTES,
@@ -617,8 +803,12 @@ def analyze_pe_file(
             "has_signature": has_signature,
             "signature_note": signature_note,
             "is_dotnet": is_dotnet,
+            "is_dotnet_apphost": is_dotnet_apphost,
+            "dotnet_apphost_target": dotnet_apphost_target,
             "analysis_scope": analysis_scope,
             "packing_suspicion": packing_suspicion,
+            "overlay": overlay_info,
+            "compressed_resources": compressed_resources,
         },
         "sections": sections,
         "imports": imports,

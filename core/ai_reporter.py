@@ -73,7 +73,7 @@ ZORUNLU GÜVENLİK VE YORUM KURALLARI:
 2. `risk` ve `recommendation` alanları sistem tarafından sabit kurallarla belirlenmiştir; kendi risk seviyeni üretme. `summary` ve `likely_purpose` metinlerinde verilen `risk` seviyesiyle çelişen veya kendi başına farklı bir risk kararı veren ifadeler kullanma.
 3. Asla "dosya güvenli" veya "güvenli" deme.
 4. `capa` tarafından tespit edilen yetenekler tek başına zararlılık göstergesi değildir. "keylogger", "RAT", "casus yazılım" gibi niyet etiketlerini yalnızca yetenek adlarından çıkarma; bu yeteneklerin meşru programlarda (uzak erişim/terminal istemcileri, yönetim veya erişilebilirlik araçları) da bulunabileceğini açıkça belirt.
-5. `tools.capa.status` veya `tools.yara.status` değeri "ok" değilse, `pe.analysis_scope` "limited" ise ya da `pe.packing_suspicion.suspected` true ise bu belirsizlikleri ve analiz sınırlamalarını `unknowns` listesine mutlaka yaz.
+5. `tools.capa.status` veya `tools.yara.status` değeri "ok" değilse, `pe.analysis_scope` "limited" ise, `pe.packing_suspicion.suspected` true ise ya da `pe.overlay.significant` / `pe.compressed_resources.significant` true ise bu belirsizlikleri ve analiz sınırlamalarını `unknowns` listesine mutlaka yaz.
 6. `findings` içindeki her bulguda yalnızca analiz JSON'unda gerçekten bulunan kanıt kimliklerini (`CAPA-001`, `YARA-001`, `IMP-001`, `IOC-001`, `STR-001`, `SEC-001`, `EXP-001`) `evidence_ids` alanında belirt; kimlik uydurma.
 7. Her `findings` iddiası (`claim`), `evidence_ids` içinde gösterdiği kanıtların söylediğinden fazlasını söyleyemez; kanıtta yer almayan algoritma, davranış veya niyet ekleme.
 8. `summary` ve `likely_purpose` alanları yalnızca `findings` içindeki kanıtlı bulgulara dayanmalıdır; `findings` listesinde desteklenmeyen bir iddia özet veya amaçta yer alamaz.
@@ -349,6 +349,10 @@ def evaluate_risk(analysis_result: dict[str, Any]) -> tuple[str, list[dict[str, 
     pe = analysis_result.get("pe") or {}
     packing = pe.get("packing_suspicion") or {}
     is_packed = bool(packing.get("suspected"))
+    overlay = pe.get("overlay") or {}
+    unscanned_overlay = bool(overlay.get("significant"))
+    comp_res = pe.get("compressed_resources") or {}
+    unscanned_resources = bool(comp_res.get("significant"))
 
     tools = analysis_result.get("tools") or {}
     capa_status = (tools.get("capa") or {}).get("status")
@@ -404,6 +408,31 @@ def evaluate_risk(analysis_result: dict[str, Any]) -> tuple[str, list[dict[str, 
                 "evidence_ids": [],
             }
         )
+    if unscanned_overlay:
+        reasons.append(
+            {
+                "rule": "UNSCANNED_OVERLAY",
+                "reason": (
+                    f"Dosyanın önemli bir bölümü (%{float(overlay.get('ratio', 0.0)) * 100:.2f}, "
+                    f"{int(overlay.get('size_bytes', 0))} bayt) PE overlay alanında yer alıyor; "
+                    "YARA ham dosyayı tarar ancak sıkıştırılmış/gömülü içeriğin içi açılıp incelenmez."
+                ),
+                "evidence_ids": [],
+            }
+        )
+    if unscanned_resources:
+        reasons.append(
+            {
+                "rule": "UNSCANNED_COMPRESSED_RESOURCE",
+                "reason": (
+                    f"Kaynak (.rsrc) bölümünde büyük yüksek entropili veri "
+                    f"(%{float(comp_res.get('ratio', 0.0)) * 100:.2f}, "
+                    f"{int(comp_res.get('total_size_bytes', 0))} bayt) bulunuyor; "
+                    "YARA ham dosyayı tarar ancak sıkıştırılmış içeriğin içi açılıp incelenmez."
+                ),
+                "evidence_ids": [],
+            }
+        )
     if sensitive_capa_ids:
         matched_names_str = ", ".join(sensitive_capa_names)
         reasons.append(
@@ -422,7 +451,7 @@ def evaluate_risk(analysis_result: dict[str, Any]) -> tuple[str, list[dict[str, 
         return "yüksek", reasons
     if other_yara_ids or is_packed:
         return "şüpheli", reasons
-    if incomplete_tools or sensitive_capa_ids:
+    if incomplete_tools or sensitive_capa_ids or unscanned_overlay or unscanned_resources:
         return "belirlenemedi", reasons
 
     reasons.append(
@@ -636,10 +665,32 @@ def _enforce_report_rules(
             "Paketlenme şüphesi tespit edildi; statik analiz bulguları eksik olabilir."
         )
 
-    if pe.get("analysis_scope") == "limited" and not any(
+    if pe.get("is_dotnet_apphost") and not any(
+        "apphost" in u.lower() or "başlatıcı" in u.lower() for u in unknowns
+    ):
+        target = pe.get("dotnet_apphost_target")
+        target_note = f" (hedef: {target})" if target else ""
+        unknowns.append(
+            f".NET başlatıcısı (apphost){target_note} nedeniyle analiz kapsamı sınırlıdır."
+        )
+    elif pe.get("analysis_scope") == "limited" and not any(
         ".net" in u.lower() or "sınırlı" in u.lower() for u in unknowns
     ):
         unknowns.append(".NET dosyası nedeniyle analiz kapsamı sınırlıdır.")
+
+    overlay = pe.get("overlay") or {}
+    if overlay.get("significant") and not any("overlay" in u.lower() for u in unknowns):
+        unknowns.append(
+            "Dosyanın önemli bir bölümü PE overlay alanında yer alıyor; YARA ham dosyayı tarar ancak sıkıştırılmış/gömülü içeriğin içi açılıp incelenmez."
+        )
+
+    comp_res = pe.get("compressed_resources") or {}
+    if comp_res.get("significant") and not any(
+        "kaynak" in u.lower() or ".rsrc" in u.lower() for u in unknowns
+    ):
+        unknowns.append(
+            "Kaynak (.rsrc) bölümünde büyük yüksek entropili veri bulunuyor; YARA ham dosyayı tarar ancak sıkıştırılmış içeriğin içi açılıp incelenmez."
+        )
 
     report["unknowns"] = unknowns
     return report

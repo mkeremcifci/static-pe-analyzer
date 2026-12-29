@@ -707,12 +707,42 @@ class MainWindow(QMainWindow):
                 if packing.get("suspected")
                 else "Hayır"
             )
+            apphost_target = pe_info.get("dotnet_apphost_target")
+            apphost_text = (
+                f"Evet (hedef: {apphost_target})"
+                if pe_info.get("is_dotnet_apphost") and apphost_target
+                else ("Evet" if pe_info.get("is_dotnet_apphost") else "Hayır")
+            )
+            overlay = pe_info.get("overlay") or {}
+            if overlay.get("present"):
+                ov_note = " — Önemli kısım incelenemedi" if overlay.get("significant") else ""
+                ov_text = (
+                    f"{safe_text(overlay.get('size_bytes'))} bayt "
+                    f"(%{float(overlay.get('ratio', 0.0)) * 100:.2f}, "
+                    f"entropi: {safe_text(overlay.get('entropy'))}){ov_note}"
+                )
+            else:
+                ov_text = "Yok (0 bayt)"
+
+            comp_res = pe_info.get("compressed_resources") or {}
+            if comp_res.get("present"):
+                cr_note = " — Önemli kısım incelenemedi" if comp_res.get("significant") else ""
+                cr_text = (
+                    f"{safe_text(comp_res.get('total_size_bytes'))} bayt "
+                    f"(%{float(comp_res.get('ratio', 0.0)) * 100:.2f}, "
+                    f"{len(comp_res.get('entries') or [])} girdi){cr_note}"
+                )
+            else:
+                cr_text = "Yok"
+
             pe_lines = [
                 f"Mimari: {safe_text(pe_info.get('architecture'))} | Alt Sistem: {safe_text(pe_info.get('subsystem'))}",
                 f"Derlenme Zamanı (UTC): {safe_text(pe_info.get('compile_time_utc'))} — {safe_text(pe_info.get('compile_time_note'))}",
                 f"İmza Tablosu: {safe_text(pe_info.get('signature_note'))}",
-                f".NET (CLR): {'Evet' if pe_info.get('is_dotnet') else 'Hayır'} | Kapsam: {safe_text(pe_info.get('analysis_scope'))}",
+                f".NET (CLR): {'Evet' if pe_info.get('is_dotnet') else 'Hayır'} | .NET Başlatıcısı (Apphost): {apphost_text} | Kapsam: {safe_text(pe_info.get('analysis_scope'))}",
                 f"Paketlenme Şüphesi: {pack_text}",
+                f"Overlay: {ov_text}",
+                f"Sıkıştırılmış Kaynaklar (.rsrc): {cr_text}",
             ]
             self.pe_info_edit.setPlainText("\n".join(pe_lines))
         else:
