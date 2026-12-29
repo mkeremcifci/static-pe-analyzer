@@ -355,3 +355,98 @@ def test_analyze_pe_file_raises_when_already_cancelled(tmp_path: Path) -> None:
 
     with pytest.raises(AnalysisCancelledError):
         analyze_pe_file(sample, cancel_event=ev)
+
+
+def test_buttons_and_drops_locked_during_analysis_and_ai_worker(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sample_file = tmp_path / "slow.exe"
+    sample_file.write_bytes(b"MZ" + b"\x00" * 64)
+    started_ev = threading.Event()
+    release_ev = threading.Event()
+
+    def _slow_analyze(*args: Any, cancel_event: threading.Event | None = None, **kwargs: Any) -> dict[str, Any]:
+        started_ev.set()
+        while not release_ev.is_set():
+            if cancel_event is not None and cancel_event.is_set():
+                raise AnalysisCancelledError("iptal")
+            time.sleep(0.02)
+        return _sample_analysis_result()
+
+    window = MainWindow(analyze_fn=_slow_analyze)
+    window.select_file(sample_file)
+    window.start_analysis()
+
+    assert started_ev.wait(timeout=2.0)
+    # Analiz sürerken yalnızca İptal aktif, diğerleri ve sürükle-bırak kapalı olmalı
+    assert window.cancel_btn.isEnabled() is True
+    assert window.select_file_btn.isEnabled() is False
+    assert window.start_btn.isEnabled() is False
+    assert window.export_json_btn.isEnabled() is False
+    assert window.export_html_btn.isEnabled() is False
+    assert window.ai_btn.isEnabled() is False
+    assert window.acceptDrops() is False
+
+    window.cancel_analysis()
+    if window._retired_workers:
+        window._retired_workers[0].wait(2000)
+    qapp.processEvents()
+
+    assert window.cancel_btn.isEnabled() is False
+    assert window.select_file_btn.isEnabled() is True
+    assert window.start_btn.isEnabled() is True
+    assert window.acceptDrops() is True
+
+    # Şimdi AI worker çalışırken buton kilitlerini test et
+    ai_started = threading.Event()
+    ai_release = threading.Event()
+
+    def _slow_ai(*args: Any, **kwargs: Any) -> tuple[dict[str, Any], dict[str, Any] | None, list[str]]:
+        ai_started.set()
+        ai_release.wait(timeout=2.0)
+        return ({"status": "ok", "model": "m", "error": None, "duration_seconds": 0.1}, None, [])
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "ui.main_window.AIConsentDialog.exec",
+        lambda self: 1,
+    )
+
+    window._ai_generate_fn = _slow_ai
+    window._current_result = _sample_analysis_result()
+    window._update_button_states()
+    window.request_ai_report()
+
+    assert ai_started.wait(timeout=2.0)
+    assert window.cancel_btn.isEnabled() is True
+    assert window.select_file_btn.isEnabled() is False
+    assert window.start_btn.isEnabled() is False
+    assert window.export_json_btn.isEnabled() is False
+    assert window.export_html_btn.isEnabled() is False
+    assert window.ai_btn.isEnabled() is False
+    assert window.acceptDrops() is False
+
+    ai_release.set()
+    if window._ai_worker is not None:
+        window._ai_worker.wait(2000)
+    qapp.processEvents()
+    window.close()
+
+
+def test_risk_reasons_and_findings_lists_enable_word_wrap(qapp: QApplication) -> None:
+    window = MainWindow()
+    assert window.risk_reasons_list.wordWrap() is True
+    assert window.risk_reasons_list.textElideMode() == Qt.TextElideMode.ElideNone
+    assert window.ai_findings_list.wordWrap() is True
+    assert window.ai_findings_list.textElideMode() == Qt.TextElideMode.ElideNone
+    window.close()
+
+
+def test_rules_resolved_outside_project_cwd(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from core import config
+
+    monkeypatch.chdir(tmp_path)
+    assert config.DEFAULT_CAPA_RULES_DIR.name == "capa"
+    assert config.DEFAULT_YARA_RULES_DIR.name == "yara"
+    assert config.DEFAULT_CAPA_RULES_DIR.is_dir()
+    assert config.DEFAULT_YARA_RULES_DIR.is_dir()

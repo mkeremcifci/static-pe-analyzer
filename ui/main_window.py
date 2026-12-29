@@ -68,6 +68,8 @@ class MainWindow(QMainWindow):
         self._ai_run_id: int = 0
         self._analysis_worker: AnalysisWorker | None = None
         self._ai_worker: AIReportWorker | None = None
+        self._is_analyzing: bool = False
+        self._is_ai_running: bool = False
         self._retired_workers: list[Any] = []
 
         self.setWindowTitle("PE Statik Analiz Aracı")
@@ -185,6 +187,9 @@ class MainWindow(QMainWindow):
 
         self.risk_reasons_list = QListWidget(risk_group)
         self.risk_reasons_list.setMaximumHeight(130)
+        self.risk_reasons_list.setWordWrap(True)
+        self.risk_reasons_list.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.risk_reasons_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.risk_reasons_list.itemClicked.connect(self._on_evidence_item_clicked)
         risk_layout.addWidget(self.risk_reasons_list)
 
@@ -231,6 +236,9 @@ class MainWindow(QMainWindow):
         ai_layout.addWidget(findings_title)
 
         self.ai_findings_list = QListWidget(ai_group)
+        self.ai_findings_list.setWordWrap(True)
+        self.ai_findings_list.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.ai_findings_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.ai_findings_list.itemClicked.connect(self._on_evidence_item_clicked)
         ai_layout.addWidget(self.ai_findings_list, 1)
 
@@ -357,14 +365,18 @@ class MainWindow(QMainWindow):
         """Aktif analiz ve AI görevlerini iptal eder, eski sonuçların yazılmasını engeller."""
         self._analysis_run_id += 1
         self._ai_run_id += 1
+        self._is_analyzing = False
+        self._is_ai_running = False
 
-        if self._analysis_worker is not None and self._analysis_worker.isRunning():
+        if self._analysis_worker is not None:
             self._analysis_worker.request_cancel()
-            self._retire_worker(self._analysis_worker)
+            if self._analysis_worker.isRunning():
+                self._retire_worker(self._analysis_worker)
         self._analysis_worker = None
 
-        if self._ai_worker is not None and self._ai_worker.isRunning():
-            self._retire_worker(self._ai_worker)
+        if self._ai_worker is not None:
+            if self._ai_worker.isRunning():
+                self._retire_worker(self._ai_worker)
         self._ai_worker = None
 
         self.progress_bar.setRange(0, 1)
@@ -404,15 +416,21 @@ class MainWindow(QMainWindow):
         worker.cancelled.connect(self._on_analysis_cancelled)
         worker.failed.connect(self._on_analysis_failed)
         self._analysis_worker = worker
+        self._is_analyzing = True
         self._update_button_states()
         worker.start()
 
     def cancel_analysis(self) -> None:
-        """Çalışan analizi iptal eder ve eski sonucun ekrana yazılmasını engeller."""
-        if self._analysis_worker is None or not self._analysis_worker.isRunning():
+        """Çalışan analizi veya AI raporunu iptal eder ve eski sonucun yazılmasını engeller."""
+        if not (self._is_analyzing or self._is_ai_running):
             return
+        was_ai = self._is_ai_running and not self._is_analyzing
         self._invalidate_pending_work()
-        self.stage_label.setText("Durum: Analiz kullanıcı tarafından iptal edildi.")
+        self.stage_label.setText(
+            "Durum: Yapay zeka raporu iptal edildi."
+            if was_ai
+            else "Durum: Analiz kullanıcı tarafından iptal edildi."
+        )
         self._update_button_states()
 
     def _on_analysis_progress(self, run_id: int, message: str) -> None:
@@ -424,6 +442,7 @@ class MainWindow(QMainWindow):
         if run_id != self._analysis_run_id:
             return
         self._analysis_worker = None
+        self._is_analyzing = False
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(1)
 
@@ -438,6 +457,7 @@ class MainWindow(QMainWindow):
         if run_id != self._analysis_run_id:
             return
         self._analysis_worker = None
+        self._is_analyzing = False
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(0)
         self.stage_label.setText("Durum: Analiz iptal edildi.")
@@ -447,6 +467,7 @@ class MainWindow(QMainWindow):
         if run_id != self._analysis_run_id:
             return
         self._analysis_worker = None
+        self._is_analyzing = False
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(0)
         self.stage_label.setText(safe_text(error_message))
@@ -486,6 +507,7 @@ class MainWindow(QMainWindow):
         worker.finished_ai.connect(self._on_ai_finished)
         worker.failed_ai.connect(self._on_ai_failed)
         self._ai_worker = worker
+        self._is_ai_running = True
         self._update_button_states()
         worker.start()
 
@@ -499,6 +521,7 @@ class MainWindow(QMainWindow):
         if run_id != self._ai_run_id or self._current_result is None:
             return
         self._ai_worker = None
+        self._is_ai_running = False
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(1)
 
@@ -520,6 +543,7 @@ class MainWindow(QMainWindow):
         if run_id != self._ai_run_id:
             return
         self._ai_worker = None
+        self._is_ai_running = False
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(0)
         self.stage_label.setText(safe_text(error_message))
@@ -837,15 +861,16 @@ class MainWindow(QMainWindow):
             export_html(self._current_result, Path(path_str))
 
     def _update_button_states(self) -> None:
-        analysis_running = self._analysis_worker is not None and self._analysis_worker.isRunning()
-        ai_running = self._ai_worker is not None and self._ai_worker.isRunning()
+        busy = self._is_analyzing or self._is_ai_running
         has_result = self._current_result is not None
 
-        self.start_btn.setEnabled(self._selected_file is not None and not analysis_running)
-        self.cancel_btn.setEnabled(analysis_running)
-        self.export_json_btn.setEnabled(has_result and not analysis_running)
-        self.export_html_btn.setEnabled(has_result and not analysis_running)
-        self.ai_btn.setEnabled(has_result and not analysis_running and not ai_running)
+        self.setAcceptDrops(not busy)
+        self.select_file_btn.setEnabled(not busy)
+        self.start_btn.setEnabled(self._selected_file is not None and not busy)
+        self.cancel_btn.setEnabled(busy)
+        self.export_json_btn.setEnabled(has_result and not busy)
+        self.export_html_btn.setEnabled(has_result and not busy)
+        self.ai_btn.setEnabled(has_result and not busy)
         set_plain_tooltip(
             self.ai_btn,
             "Yapay zekaya gönderilecek veriyi önce önizleme penceresinde gösterir ve onay ister.",

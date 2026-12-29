@@ -48,15 +48,25 @@ SENSITIVE_CAPA_RULE_NAMES = (
 
 # Proje kök dizini ve varsayılan kural klasörleri
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_CAPA_RULES_DIR = Path(
-    os.environ.get("CAPA_RULES_DIR", str(PROJECT_ROOT / "rules" / "capa"))
-)
-DEFAULT_CAPA_SIGS_DIR = Path(
-    os.environ.get("CAPA_SIGS_DIR", str(PROJECT_ROOT / "rules" / "sigs"))
-)
-DEFAULT_YARA_RULES_DIR = Path(
-    os.environ.get("YARA_RULES_DIR", str(PROJECT_ROOT / "rules" / "yara"))
-)
+
+
+def _resolve_default_dir(env_var: str, relative_parts: tuple[str, ...]) -> Path:
+    """Ortam değişkeni, paket kökü veya çalışma dizininden varsayılan klasör yolunu çözer."""
+    env_val = os.environ.get(env_var, "").strip()
+    if env_val:
+        return Path(env_val)
+    pkg_candidate = PROJECT_ROOT.joinpath(*relative_parts)
+    if pkg_candidate.exists():
+        return pkg_candidate
+    cwd_candidate = Path.cwd().joinpath(*relative_parts)
+    if cwd_candidate.exists():
+        return cwd_candidate
+    return pkg_candidate
+
+
+DEFAULT_CAPA_RULES_DIR = _resolve_default_dir("CAPA_RULES_DIR", ("rules", "capa"))
+DEFAULT_CAPA_SIGS_DIR = _resolve_default_dir("CAPA_SIGS_DIR", ("rules", "sigs"))
+DEFAULT_YARA_RULES_DIR = _resolve_default_dir("YARA_RULES_DIR", ("rules", "yara"))
 
 # Araç zaman aşımları (saniye)
 CAPA_TIMEOUT_SECONDS = 300
