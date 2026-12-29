@@ -94,6 +94,7 @@ pe-analyzer-ui
 - Dosya seçebilir veya pencereye sürükleyip bırakabilirsiniz.
 - Analiz arka planda çalışır; aşama göstergesi ve iptal desteği bulunur.
 - Yapay zeka yorumu isteğe bağlıdır; API'ye veri gönderilmeden önce gönderilecek içerik gösterilerek onay alınır.
+- **macOS `hidden` bayrağı notu:** Proje iCloud ile eşitlenen Masaüstü'nde olduğunda `.venv` ve altındaki `PySide6/Qt/plugins` dosyaları `hidden` bayrağı alabilir ve Qt eklenti yükleyicisi (`cocoa`/`offscreen`) eklentileri atlayabilir. `Could not find the Qt platform plugin "cocoa"` hatası alırsanız `.venv` için gizlilik bayrağını kaldırın: `chflags -R nohidden .venv`
 
 ## Testleri Çalıştırma
 
