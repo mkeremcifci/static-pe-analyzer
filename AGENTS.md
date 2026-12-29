@@ -29,7 +29,7 @@ macOS. Komutları macOS için ver; Windows'a özel yol, araç veya API kullanma.
 
 # Git
 - Depo yoksa git init yap ve kod yazmadan önce .gitignore oluştur (.venv/, .env, samples/, __pycache__/, .DS_Store).
-- Testler geçince anlamlı, Türkçe mesajlı commit'ler at. Commit'ten önce git status ile eklenen dosyaları kontrol et.
+- Testler geçince anlamlı commit'ler at. Commit mesajları, etiket açıklamaları, branch adları ve diğer tüm Git metinleri İngilizce olsun; benimle yine Türkçe konuş. Commit'ten önce git status ile eklenen dosyaları kontrol et.
 - Her görev bitip ben onaylayınca etiket ekle: v0.1.0 (Görev 1), v0.2.0, ... v0.5.0.
 - Onayım olmadan push, force push, reset --hard veya geçmişi değiştirme yapma.
 
