@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import multiprocessing
+from multiprocessing.connection import Connection
 import os
-import queue
 import threading
 import time
 from pathlib import Path
@@ -31,14 +31,20 @@ def _terminate_process(proc: multiprocessing.Process) -> None:
 def _worker_wrapper(
     fn: Callable[..., Any],
     args: tuple[Any, ...],
-    out_queue: Any,
+    send_conn: Connection,
 ) -> None:
-    """Alt süreçte hedef fonksiyonu çalıştırır ve sonucu kuyruğa yazar."""
+    """Alt süreçte hedef fonksiyonu çalıştırır ve sonucu boruya yazar."""
     try:
-        result = fn(*args)
-        out_queue.put({"ok": True, "result": result})
-    except Exception as exc:  # pragma: no cover - alt süreç hata yakalama
-        out_queue.put({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        try:
+            result = fn(*args)
+            send_conn.send({"ok": True, "result": result})
+        except Exception as exc:  # pragma: no cover - alt süreç hata yakalama
+            try:
+                send_conn.send({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+            except OSError:
+                pass
+    finally:
+        send_conn.close()
 
 
 def run_with_timeout(
@@ -63,41 +69,61 @@ def run_with_timeout(
         os.environ["PYTHONPATH"] = os.pathsep.join([_PROJECT_ROOT, *pp_parts])
 
     ctx = multiprocessing.get_context("spawn")
-    out_queue: Any = ctx.Queue()
-    proc = ctx.Process(target=_worker_wrapper, args=(fn, args, out_queue))
-    proc.start()
+    recv_conn, send_conn = ctx.Pipe(duplex=False)
+    proc = ctx.Process(target=_worker_wrapper, args=(fn, args, send_conn))
+    try:
+        try:
+            proc.start()
+        finally:
+            send_conn.close()
 
-    timeout_val = max(0.01, float(timeout_seconds))
-    if cancel_event is None:
-        proc.join(timeout=timeout_val)
-    else:
+        timeout_val = max(0.01, float(timeout_seconds))
         deadline = time.monotonic() + timeout_val
-        while proc.is_alive():
-            if cancel_event.is_set():
+        payload: Any = None
+        got_payload = False
+        recv_failed = False
+
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
                 _terminate_process(proc)
-                out_queue.close()
-                out_queue.join_thread()
                 return "cancelled", None
+
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            proc.join(timeout=min(0.1, remaining))
 
-    if proc.is_alive():
-        _terminate_process(proc)
-        out_queue.close()
-        out_queue.join_thread()
-        return "timeout", None
+            if recv_conn.poll(min(0.05, remaining)):
+                try:
+                    payload = recv_conn.recv()
+                    got_payload = True
+                except (EOFError, OSError):
+                    payload = None
+                    recv_failed = True
+                break
 
-    try:
-        payload = out_queue.get_nowait()
-    except queue.Empty:
-        payload = None
+            if not proc.is_alive():
+                break
+
+        if got_payload or recv_failed:
+            proc.join(timeout=2.0)
+            if proc.is_alive():
+                _terminate_process(proc)
+        else:
+            if proc.is_alive():
+                _terminate_process(proc)
+                return "timeout", None
+            proc.join(timeout=2.0)
+            if recv_conn.poll(0):
+                try:
+                    payload = recv_conn.recv()
+                    got_payload = True
+                except (EOFError, OSError):
+                    payload = None
+                    recv_failed = True
     finally:
-        out_queue.close()
-        out_queue.join_thread()
+        recv_conn.close()
 
-    if not isinstance(payload, dict):
+    if recv_failed or not got_payload or not isinstance(payload, dict):
         return "error", f"Alt süreç beklenmeyen şekilde sonlandı (çıkış kodu: {proc.exitcode})."
     if not payload.get("ok"):
         return "error", payload.get("error", "Bilinmeyen alt süreç hatası.")

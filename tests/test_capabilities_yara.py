@@ -19,6 +19,16 @@ def _slow_worker(sleep_seconds: float) -> str:
     return "done"
 
 
+def _large_payload_worker(size_bytes: int) -> bytes:
+    """macOS spawn büyük sonuç (1 MB+) testi için modül-üstü fonksiyon."""
+    return b"A" * size_bytes
+
+
+def _crash_worker(exit_code: int) -> None:
+    """macOS spawn beklenmeyen çökme testi için modül-üstü fonksiyon."""
+    os._exit(exit_code)
+
+
 def _build_pe_with_section_flags(
     *,
     section_flags: int,
@@ -159,6 +169,19 @@ def test_multiprocessing_timeout_on_macos(tmp_path: Path) -> None:
     assert any("zaman aşımı" in w.lower() for w in res["warnings"])
     # YARA yine de çalışıp tamamlanmış olmalı
     assert res["tools"]["yara"]["status"] == "ok"
+
+
+def test_run_with_timeout_large_payload() -> None:
+    size = 1024 * 1024
+    status, payload = run_with_timeout(_large_payload_worker, (size,), timeout_seconds=15.0)
+    assert status == "ok"
+    assert payload == b"A" * size
+
+
+def test_run_with_timeout_crash_preserves_exitcode() -> None:
+    status, err = run_with_timeout(_crash_worker, (7,), timeout_seconds=5.0)
+    assert status == "error"
+    assert err == "Alt süreç beklenmeyen şekilde sonlandı (çıkış kodu: 7)."
 
 
 def test_capa_address_limit_20_preserves_matches_count(
