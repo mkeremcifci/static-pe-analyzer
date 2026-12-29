@@ -1,4 +1,4 @@
-# PE Analiz Çıktısı JSON Şeması (`schema_version: "1.2.0"`)
+# PE Analiz Çıktısı JSON Şeması (`schema_version: "1.3.0"`)
 
 Bu belge, `core.pe_analyzer` ve `analyze <dosya>` komut satırı aracının ürettiği JSON çıktısının resmi şemasını tanımlar.
 
@@ -6,7 +6,7 @@ Bu belge, `core.pe_analyzer` ve `analyze <dosya>` komut satırı aracının üre
 
 | Alan | Tür | Açıklama |
 | :--- | :--- | :--- |
-| `schema_version` | `string` | Şema sürümü (`"1.2.0"`). |
+| `schema_version` | `string` | Şema sürümü (`"1.3.0"`). |
 | `status` | `string` | `"ok"` \| `"partial"` \| `"error"` (Aşağıdaki kurallara göre atanır). |
 | `error` | `object \| null` | Hata durumunda `{"code": string, "message": string}`, aksi halde `null`. |
 | `file` | `object` | Dosya kimlik ve özet bilgileri. |
@@ -20,8 +20,11 @@ Bu belge, `core.pe_analyzer` ve `analyze <dosya>` komut satırı aracının üre
 | `tools` | `object` | `capa` ve `yara` araçlarının çalışma durumu, kural sürümü ve süresi. |
 | `limits` | `object` | Uygulanan sınırlar ve her liste için toplam/gösterilen sayılar. |
 | `warnings` | `array<string>` | Analiz sırasındaki Türkçe uyarılar. |
+| `risk` | `string` | Sabit kurallarla belirlenen deterministik risk seviyesi (`"düşük"` \| `"şüpheli"` \| `"yüksek"` \| `"belirlenemedi"`). |
+| `risk_reasons` | `array<object>` | Risk kararını oluşturan kural nedenleri (`rule`, `reason`, `evidence_ids`). |
+| `recommendation` | `string` | Risk seviyesine göre sabit kurallarla üretilen Türkçe öneri. |
 | `ai_status` | `object` *(isteğe bağlı)* | `--ai` kullanıldığında yapay zeka raporlama durumu (`status`, `model`, `error`, `duration_seconds`). |
-| `ai_report` | `object \| null` *(isteğe bağlı)* | `--ai` kullanıldığında Gemini tarafından üretilen yapılandırılmış Türkçe rapor; hata/atlama durumunda `null`. |
+| `ai_report` | `object \| null` *(isteğe bağlı)* | `--ai` kullanıldığında Gemini tarafından üretilen ve kodla doğrulanan yapılandırılmış Türkçe rapor; hata/atlama/reddedilme durumunda `null`. |
 
 ### `status` Değer Kuralları
 - `"ok"`: PE analizi, `capa` ve `yara` taramaları eksiksiz tamamlandı (`tools.capa.status == "ok"` ve `tools.yara.status == "ok"`), `.NET` sınırlaması veya string liste kırpılması yok.
@@ -239,7 +242,24 @@ Her liste için toplam ve gösterilen öğe sayısını bildirir:
 }
 ```
 
-### 11. `ai_status` ve `ai_report` *(İsteğe Bağlı, `--ai` ile eklenir)*
+### 11. `risk`, `risk_reasons` ve `recommendation`
+Her analiz çıktısında (yerel analizde, hata durumunda ve `--ai` ile) kod tarafından deterministik olarak hesaplanır; yapay zeka veya doğrulama adımı bu alanları değiştirmez.
+```json
+{
+  "risk": "şüpheli",
+  "risk_reasons": [
+    {
+      "rule": "OTHER_YARA_MATCH",
+      "reason": "Genel/şüpheli veya düşük güvenli YARA kuralı eşleşmesi tespit edildi.",
+      "evidence_ids": ["YARA-001"]
+    }
+  ],
+  "recommendation": "Şüpheli göstergeler tespit edildi. Dosyayı üretim ortamında çalıştırmayın; dijital imzayı doğrulayın ve gerekirse izole ortam içinde dinamik analiz yapın."
+}
+```
+- `risk`: `"düşük"` | `"şüpheli"` | `"yüksek"` | `"belirlenemedi"`. (`capa` ve `yara` ikisi de `"ok"` değilse `"düşük"` olamaz.)
+
+### 12. `ai_status` ve `ai_report` *(İsteğe Bağlı, `--ai` ile eklenir)*
 ```json
 {
   "ai_status": {
@@ -249,17 +269,8 @@ Her liste için toplam ve gösterilen öğe sayısını bildirir:
     "duration_seconds": 1.842
   },
   "ai_report": {
-    "risk": "şüpheli",
-    "risk_reasons": [
-      {
-        "rule": "OTHER_YARA_MATCH",
-        "reason": "Genel/şüpheli veya düşük güvenli YARA kuralı eşleşmesi tespit edildi.",
-        "evidence_ids": ["YARA-001"]
-      }
-    ],
     "summary": "Dosyanın sade Türkçe özeti.",
     "likely_purpose": "Olası amaç açıklaması.",
-    "recommendation": "Önerilen sonraki adım.",
     "findings": [
       {
         "claim": "Kanıt kimliğine dayalı teknik bulgu.",
@@ -269,18 +280,23 @@ Her liste için toplam ve gösterilen öğe sayısını bildirir:
     ],
     "unknowns": [
       "Varsa eksik araç veya belirsizlik notları."
-    ]
+    ],
+    "validation": {
+      "narrative_verified": true,
+      "removed_findings": []
+    }
   }
 }
 ```
 - `ai_status.status`: `"ok"` | `"skipped"` | `"error"` | `"timeout"`.
-- `ai_report.risk`: `"düşük"` | `"şüpheli"` | `"yüksek"` | `"belirlenemedi"`. (`capa` ve `yara` ikisi de `"ok"` değilse `"düşük"` olamaz.)
 - `ai_report.findings[].confidence`: `"düşük"` | `"orta"` | `"yüksek"`.
+- `ai_report.validation.narrative_verified`: Geçersiz kanıt nedeniyle hiçbir iddia çıkarılmadıysa `true`, en az bir iddia çıkarıldıysa `false`. İddia çıkarıldığında `summary` ve `likely_purpose` alanları `"Doğrulanamadı; bulgular listesine bakın."` ile değiştirilir.
+- `ai_report.validation.removed_findings`: Geçerli kanıtı kalmadığı için çıkarılan iddialar (`{"claim": string, "invalid_evidence_ids": array<string>, "reason": string}`).
 
-### 12. Hata Durumu Örneği (PE Olmayan / Bozuk Dosya)
+### 13. Hata Durumu Örneği (PE Olmayan / Bozuk Dosya)
 ```json
 {
-  "schema_version": "1.2.0",
+  "schema_version": "1.3.0",
   "status": "error",
   "error": {
     "code": "INVALID_PE",
@@ -329,6 +345,15 @@ Her liste için toplam ve gösterilen öğe sayısını bildirir:
   },
   "warnings": [
     "Dosya geçerli bir PE olmadığı için analiz yapılamadı."
-  ]
+  ],
+  "risk": "belirlenemedi",
+  "risk_reasons": [
+    {
+      "rule": "INCOMPLETE_ANALYSIS",
+      "reason": "Tarama kapsamı eksik (capa=skipped, yara=skipped, scope=None).",
+      "evidence_ids": []
+    }
+  ],
+  "recommendation": "Mevcut statik bulgularla dosyanın güvenli olduğu sonucu çıkarılamaz. Eksik tarama veya tek başına niyet kanıtlamayan hassas yetenekler nedeniyle kaynağı ve imzayı doğrulayın, gerekiyorsa izole ortam içinde inceleyin."
 }
 ```

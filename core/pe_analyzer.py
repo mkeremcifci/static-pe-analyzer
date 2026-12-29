@@ -10,6 +10,7 @@ from typing import Any
 
 import pefile
 
+from core.ai_reporter import build_recommendation, evaluate_risk
 from core.capa_runner import run_capa_analysis
 from core.config import (
     MAX_ASCII_STRINGS,
@@ -98,7 +99,7 @@ def _build_error_result(
     warnings: list[str],
 ) -> dict[str, Any]:
     """Şemaya uygun hata JSON çıktısı oluşturur."""
-    return {
+    result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "status": "error",
         "error": {"code": code, "message": message},
@@ -127,6 +128,11 @@ def _build_error_result(
         "limits": _empty_limits(),
         "warnings": warnings,
     }
+    risk, risk_reasons = evaluate_risk(result)
+    result["risk"] = risk
+    result["risk_reasons"] = risk_reasons
+    result["recommendation"] = build_recommendation(risk)
+    return result
 
 
 def _format_compile_time(timestamp: int) -> str | None:
@@ -548,7 +554,7 @@ def analyze_pe_file(
         "yara_matches": {"total": len(yara_matches), "shown": len(yara_matches)},
     }
 
-    return {
+    result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "status": status,
         "error": None,
@@ -583,3 +589,8 @@ def analyze_pe_file(
         "limits": limits,
         "warnings": warnings,
     }
+    risk, risk_reasons = evaluate_risk(result)
+    result["risk"] = risk
+    result["risk_reasons"] = risk_reasons
+    result["recommendation"] = build_recommendation(risk)
+    return result

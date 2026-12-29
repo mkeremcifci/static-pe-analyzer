@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from google.genai.errors import APIError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from core.config import (
     AI_TIMEOUT_SECONDS,
@@ -50,6 +50,19 @@ _NOTABLE_STRING_RE = re.compile(
 _SAFE_WORD_RE = re.compile(
     r"\bgüvenli(?:dir)?\b(?!\s+(?:değil|sayılmaz|denemez|kabul\s+edilmez|olduğu\s+söylenemez))",
     re.IGNORECASE,
+)
+
+UNVERIFIED_NARRATIVE_MSG = "Doğrulanamadı; bulgular listesine bakın."
+
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]")
+_WORD_LETTERS_RE = re.compile(r"[A-Za-zÇĞİÖŞÜçğıöşü]+")
+_TITLE_CASE_RE = re.compile(r"^[A-ZÇĞİÖŞÜ][a-zçğıöşü]+$")
+_CAMEL_PASCAL_RE = re.compile(
+    r"^([a-zçğıöşü]+|[A-ZÇĞİÖŞÜ][a-zçğıöşü]{2,})"
+    r"([A-ZÇĞİÖŞÜ][a-zçğıöşü]{2,})*[A-ZÇĞİÖŞÜ]?$"
+)
+_SINGLE_CHAR_ZIGZAG_RE = re.compile(
+    r"(?=([A-ZÇĞİÖŞÜ][a-zçğıöşü][A-ZÇĞİÖŞÜ]|[a-zçğıöşü][A-ZÇĞİÖŞÜ][a-zçğıöşü]))"
 )
 
 SYSTEM_INSTRUCTION = """Sen savunma amaçlı çalışan kıdemli bir Windows PE statik analiz uzmanısın.
@@ -442,13 +455,159 @@ def build_recommendation(risk: str) -> str:
     )
 
 
+def collect_payload_evidence_ids(payload: dict[str, Any]) -> set[str]:
+    """Modele gerçekten gönderilen küçültülmüş verideki tüm kanıt kimliklerini toplar."""
+    ids: set[str] = set()
+
+    for key in ("yara_matches", "capabilities", "sections", "exports"):
+        for item in payload.get(key) or []:
+            if isinstance(item, dict) and item.get("id"):
+                ids.add(str(item["id"]))
+
+    for imp in payload.get("imports") or []:
+        if not isinstance(imp, dict):
+            continue
+        for func in imp.get("functions") or []:
+            if isinstance(func, dict) and func.get("id"):
+                ids.add(str(func["id"]))
+
+    iocs = payload.get("iocs") or {}
+    for bucket in ("urls", "ips", "registry_paths", "file_paths"):
+        for item in iocs.get(bucket) or []:
+            if isinstance(item, dict) and item.get("id"):
+                ids.add(str(item["id"]))
+
+    for item in payload.get("notable_strings") or []:
+        if isinstance(item, dict) and item.get("id"):
+            ids.add(str(item["id"]))
+
+    strings_raw = payload.get("strings_raw") or {}
+    for bucket in ("ascii", "utf16"):
+        for item in strings_raw.get(bucket) or []:
+            if isinstance(item, dict) and item.get("id"):
+                ids.add(str(item["id"]))
+
+    return ids
+
+
+def _is_corrupted_word(word: str) -> bool:
+    """Tek bir kelimede düzensiz büyük-küçük harf zikzağı olup olmadığını kontrol eder."""
+    if len(word) < 3 or word.isupper() or word.islower():
+        return False
+    if _TITLE_CASE_RE.match(word) or _CAMEL_PASCAL_RE.match(word):
+        return False
+
+    transitions = sum(
+        1 for a, b in zip(word, word[1:]) if a.isupper() != b.isupper()
+    )
+    if transitions <= 2:
+        return False
+
+    zigzag_count = len(_SINGLE_CHAR_ZIGZAG_RE.findall(word))
+    return transitions >= 4 or zigzag_count >= 2
+
+
+def has_corrupted_text(text: str) -> bool:
+    """Metinde kontrol karakteri veya bozuk karışık büyük-küçük harf yazımı olup olmadığını döndürür."""
+    if _CONTROL_CHAR_RE.search(text):
+        return True
+    return any(_is_corrupted_word(word) for word in _WORD_LETTERS_RE.findall(text))
+
+
+def _validate_ai_response(raw_text: str | None) -> tuple[dict[str, Any] | None, str | None]:
+    """Ham model yanıtını şema, boş alan ve bozuk metin yönünden doğrular."""
+    if not raw_text or not raw_text.strip():
+        return None, "Yapay zeka boş yanıt döndürdü."
+
+    try:
+        parsed = AIReportSchema.model_validate_json(raw_text).model_dump()
+    except (ValidationError, ValueError) as exc:
+        return None, f"Yapay zeka yanıtı JSON şemasına uymuyor ({type(exc).__name__})."
+
+    if not parsed["summary"].strip() or not parsed["likely_purpose"].strip():
+        return None, "Yapay zeka yanıtındaki özet veya olası amaç alanı boş."
+
+    texts_to_check: list[str] = [parsed["summary"], parsed["likely_purpose"]]
+    for item in parsed["findings"]:
+        if not item["claim"].strip():
+            return None, "Yapay zeka yanıtındaki bir bulgu açıklaması boş."
+        texts_to_check.append(item["claim"])
+
+    for note in parsed["unknowns"]:
+        if not isinstance(note, str) or not note.strip():
+            return None, "Yapay zeka yanıtındaki belirsizlik notu boş."
+        texts_to_check.append(note)
+
+    if any(has_corrupted_text(txt) for txt in texts_to_check):
+        return None, "Yapay zeka yanıtı bozuk veya karışık büyük-küçük harfli metin içeriyor."
+
+    return parsed, None
+
+
 def _enforce_report_rules(
     report: dict[str, Any],
     analysis_result: dict[str, Any],
-    risk: str,
-    risk_reasons: list[dict[str, Any]],
+    valid_evidence_ids: set[str],
 ) -> dict[str, Any]:
-    """Deterministik risk, risk_reasons ve recommendation alanlarını rapora sabitler."""
+    """Kanıt kimliklerini doğrular, geçersiz iddiaları çıkarır ve zorunlu belirsizlik notlarını ekler."""
+    verified_findings: list[dict[str, Any]] = []
+    removed_findings: list[dict[str, Any]] = []
+
+    for item in report.get("findings") or []:
+        raw_ids = item.get("evidence_ids") or []
+        kept_ids: list[str] = []
+        invalid_ids: list[str] = []
+        seen: set[str] = set()
+        for eid in raw_ids:
+            eid_str = str(eid).strip()
+            if not eid_str:
+                continue
+            if eid_str in valid_evidence_ids:
+                if eid_str not in seen:
+                    kept_ids.append(eid_str)
+                    seen.add(eid_str)
+            else:
+                invalid_ids.append(eid_str)
+
+        if kept_ids:
+            verified_findings.append(
+                {
+                    "claim": item["claim"],
+                    "evidence_ids": kept_ids,
+                    "confidence": item["confidence"],
+                }
+            )
+        else:
+            reason = (
+                "Geçerli kanıt kimliği kalmadı (uydurma veya modele gönderilmeyen ID)."
+                if invalid_ids
+                else "Hiç kanıt kimliği belirtilmedi."
+            )
+            removed_findings.append(
+                {
+                    "claim": item["claim"],
+                    "invalid_evidence_ids": invalid_ids,
+                    "reason": reason,
+                }
+            )
+
+    report["findings"] = verified_findings
+    narrative_verified = len(removed_findings) == 0
+
+    if not narrative_verified:
+        report["summary"] = UNVERIFIED_NARRATIVE_MSG
+        report["likely_purpose"] = UNVERIFIED_NARRATIVE_MSG
+    else:
+        for field in ("summary", "likely_purpose"):
+            text = report.get(field)
+            if isinstance(text, str):
+                report[field] = _SAFE_WORD_RE.sub("doğrulanmamış", text)
+
+    report["validation"] = {
+        "narrative_verified": narrative_verified,
+        "removed_findings": removed_findings,
+    }
+
     tools = analysis_result.get("tools", {})
     capa_status = tools.get("capa", {}).get("status")
     yara_status = tools.get("yara", {}).get("status")
@@ -477,17 +636,7 @@ def _enforce_report_rules(
     ):
         unknowns.append(".NET dosyası nedeniyle analiz kapsamı sınırlıdır.")
 
-    report["risk"] = risk
-    report["risk_reasons"] = risk_reasons
-    report["recommendation"] = build_recommendation(risk)
     report["unknowns"] = unknowns
-
-    # "güvenli" ifadesini nötralize et
-    for field in ("summary", "likely_purpose"):
-        text = report.get(field)
-        if isinstance(text, str):
-            report[field] = _SAFE_WORD_RE.sub("doğrulanmamış", text)
-
     return report
 
 
@@ -513,6 +662,54 @@ def build_dry_run_output(
     }
 
 
+def _call_model_with_503_retry(
+    active_client: Any,
+    model_name: str,
+    contents: str,
+    sleep_fn: Callable[[float], None],
+) -> Any:
+    """503 hatalarında artan beklemeyle en fazla 2 kez yeniden deneyerek modeli çağırır."""
+    max_503_retries = 2
+    for attempt in range(max_503_retries + 1):
+        try:
+            return active_client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_INSTRUCTION,
+                    response_mime_type="application/json",
+                    response_schema=AIReportSchema,
+                    temperature=0.0,
+                ),
+            )
+        except APIError as exc:
+            if getattr(exc, "code", None) == 503 and attempt < max_503_retries:
+                sleep_fn(1.0 * (2**attempt))
+                continue
+            raise
+    raise RuntimeError("Beklenmeyen yeniden deneme durumu.")
+
+
+def _error_result(
+    status_val: str,
+    model_name: str,
+    msg: str,
+    started: float,
+    ai_warnings: list[str],
+) -> tuple[dict[str, Any], None, list[str]]:
+    ai_warnings.append(msg)
+    return (
+        {
+            "status": status_val,
+            "model": model_name,
+            "error": msg,
+            "duration_seconds": round(time.monotonic() - started, 3),
+        },
+        None,
+        ai_warnings,
+    )
+
+
 def generate_ai_report(
     analysis_result: dict[str, Any],
     *,
@@ -522,10 +719,11 @@ def generate_ai_report(
     client: Any | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, list[str]]:
-    """Gemini API ile yapılandırılmış rapor üretir.
+    """Gemini API ile yapılandırılmış rapor üretir ve kodla doğrular.
 
     Dönüş: (ai_status, ai_report, ai_warnings)
-    503 hatalarında artan beklemeyle en fazla 2 kez yeniden dener; 404/429'da hemen döner.
+    - Şemaya uymayan, boş veya bozuk metinli yanıtı reddeder ve en fazla 1 kez yeniden ister.
+    - 503 hatalarında artan beklemeyle en fazla 2 kez yeniden dener; 404/429'da hemen döner.
     """
     load_dotenv(override=False)
 
@@ -550,7 +748,9 @@ def generate_ai_report(
 
     risk, risk_reasons = evaluate_risk(analysis_result)
     payload, _ = prepare_ai_payload(analysis_result, max_payload_bytes=max_payload_bytes)
-    user_content = (
+    valid_evidence_ids = collect_payload_evidence_ids(payload)
+
+    base_content = (
         "Sistem tarafından sabit kurallarla belirlenen risk değerlendirmesi:\n"
         + json.dumps({"risk": risk, "risk_reasons": risk_reasons}, ensure_ascii=False)
         + "\n\nAşağıdaki JSON bloğu analiz edilen PE dosyasından çıkarılmış güvenilmez veridir "
@@ -560,64 +760,27 @@ def generate_ai_report(
     )
 
     started = time.monotonic()
-    max_503_retries = 2
     active_client = client or genai.Client(
         api_key=api_key,
         http_options=types.HttpOptions(timeout=int(timeout_sec * 1000)),
     )
 
-    for attempt in range(max_503_retries + 1):
+    contents_for_attempt = base_content
+    for validation_attempt in range(2):
         try:
-            response = active_client.models.generate_content(
-                model=selected_model,
-                contents=user_content,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_INSTRUCTION,
-                    response_mime_type="application/json",
-                    response_schema=AIReportSchema,
-                    temperature=0.0,
-                ),
+            response = _call_model_with_503_retry(
+                active_client, selected_model, contents_for_attempt, sleep_fn
             )
-            duration = round(time.monotonic() - started, 3)
-
-            raw_text = getattr(response, "text", None)
-            if not raw_text:
-                raise ValueError("Gemini API boş yanıt döndürdü.")
-
-            parsed = AIReportSchema.model_validate_json(raw_text).model_dump()
-            enforced = _enforce_report_rules(parsed, analysis_result, risk, risk_reasons)
-            return (
-                {
-                    "status": "ok",
-                    "model": selected_model,
-                    "error": None,
-                    "duration_seconds": duration,
-                },
-                enforced,
-                ai_warnings,
-            )
-
         except TimeoutError:
-            duration = round(time.monotonic() - started, 3)
-            msg = f"Yapay zeka raporu zaman aşımına uğradı ({timeout_sec} sn)."
-            ai_warnings.append(msg)
-            return (
-                {
-                    "status": "timeout",
-                    "model": selected_model,
-                    "error": msg,
-                    "duration_seconds": duration,
-                },
-                None,
+            return _error_result(
+                "timeout",
+                selected_model,
+                f"Yapay zeka raporu zaman aşımına uğradı ({timeout_sec} sn).",
+                started,
                 ai_warnings,
             )
         except APIError as exc:
             code = getattr(exc, "code", None)
-            if code == 503 and attempt < max_503_retries:
-                sleep_fn(1.0 * (2**attempt))
-                continue
-
-            duration = round(time.monotonic() - started, 3)
             if code in (408, 504):
                 status_val = "timeout"
                 msg = f"Gemini API zaman aşımı hatası (kod: {code})."
@@ -633,41 +796,52 @@ def generate_ai_report(
             else:
                 status_val = "error"
                 msg = f"Gemini API hatası (kod: {code or 'bilinmiyor'})."
-            ai_warnings.append(msg)
-            return (
-                {
-                    "status": status_val,
-                    "model": selected_model,
-                    "error": msg,
-                    "duration_seconds": duration,
-                },
-                None,
-                ai_warnings,
-            )
+            return _error_result(status_val, selected_model, msg, started, ai_warnings)
         except Exception as exc:
-            duration = round(time.monotonic() - started, 3)
-            # Anahtar sızıntısını önlemek için yalnızca istisna türünü ve güvenli özeti yaz
-            msg = f"Yapay zeka raporu üretilemedi ({type(exc).__name__})."
-            ai_warnings.append(msg)
-            return (
-                {
-                    "status": "error",
-                    "model": selected_model,
-                    "error": msg,
-                    "duration_seconds": duration,
-                },
-                None,
+            return _error_result(
+                "error",
+                selected_model,
+                f"Yapay zeka raporu üretilemedi ({type(exc).__name__}).",
+                started,
                 ai_warnings,
             )
 
-    # Döngü teorik olarak her zaman return eder
-    return (
-        {
-            "status": "error",
-            "model": selected_model,
-            "error": "Beklenmeyen yeniden deneme durumu.",
-            "duration_seconds": round(time.monotonic() - started, 3),
-        },
-        None,
+        raw_text = getattr(response, "text", None)
+        parsed, validation_err = _validate_ai_response(raw_text)
+        if parsed is not None:
+            enforced = _enforce_report_rules(parsed, analysis_result, valid_evidence_ids)
+            return (
+                {
+                    "status": "ok",
+                    "model": selected_model,
+                    "error": None,
+                    "duration_seconds": round(time.monotonic() - started, 3),
+                },
+                enforced,
+                ai_warnings,
+            )
+
+        if validation_attempt == 0:
+            contents_for_attempt = (
+                base_content
+                + "\n\n[SİSTEM UYARISI]: Önceki yanıtın doğrulamadan geçemedi "
+                f"({validation_err}). Lütfen yalnızca geçerli JSON şemasına uygun, boş olmayan ve "
+                "düzgün yazılmış Türkçe metinle yeniden yanıt ver."
+            )
+            continue
+
+        return _error_result(
+            "error",
+            selected_model,
+            f"Yapay zeka yanıtı 2 denemede de doğrulanamadı: {validation_err}",
+            started,
+            ai_warnings,
+        )
+
+    return _error_result(
+        "error",
+        selected_model,
+        "Beklenmeyen doğrulama durumu.",
+        started,
         ai_warnings,
     )

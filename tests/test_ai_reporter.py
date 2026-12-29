@@ -12,9 +12,13 @@ from google.genai.errors import APIError
 
 from core.ai_reporter import (
     SYSTEM_INSTRUCTION,
+    UNVERIFIED_NARRATIVE_MSG,
     build_dry_run_output,
+    build_recommendation,
+    collect_payload_evidence_ids,
     evaluate_risk,
     generate_ai_report,
+    has_corrupted_text,
     mask_username_paths,
     prepare_ai_payload,
 )
@@ -22,8 +26,8 @@ from core.cli import main as cli_main
 
 
 def _sample_analysis_result() -> dict[str, Any]:
-    return {
-        "schema_version": "1.2.0",
+    res: dict[str, Any] = {
+        "schema_version": "1.3.0",
         "status": "ok",
         "error": None,
         "file": {
@@ -143,6 +147,11 @@ def _sample_analysis_result() -> dict[str, Any]:
         "limits": {},
         "warnings": [r"Dosya yolu: C:\Users\ayse\AppData\Local\temp.exe"],
     }
+    risk, risk_reasons = evaluate_risk(res)
+    res["risk"] = risk
+    res["risk_reasons"] = risk_reasons
+    res["recommendation"] = build_recommendation(risk)
+    return res
 
 
 class _FakeModels:
@@ -262,8 +271,13 @@ def test_both_capa_and_yara_not_ok_forbids_low_risk(monkeypatch: pytest.MonkeyPa
     ai_status, ai_report, _ = generate_ai_report(data, client=fake_client)
     assert ai_status["status"] == "ok"
     assert ai_report is not None
+    # risk, risk_reasons ve recommendation artık ai_report içinde değil, üst düzeydedir
+    assert "risk" not in ai_report
+    assert "risk_reasons" not in ai_report
+    assert "recommendation" not in ai_report
+    risk, _ = evaluate_risk(data)
     # Packing şüphesi olduğu için öncelik sırasıyla 'şüpheli' (araçlar eksik olsa bile)
-    assert ai_report["risk"] == "şüpheli"
+    assert risk == "şüpheli"
     assert any("capa" in u.lower() and "yara" in u.lower() for u in ai_report["unknowns"])
     assert any("paket" in u.lower() for u in ai_report["unknowns"])
     assert "güvenli" not in ai_report["summary"].lower()
@@ -329,7 +343,10 @@ def test_cli_without_ai_does_not_call_gemini_and_dry_run_works_without_key(
     assert called is False
     out_plain = json.loads(capsys.readouterr().out)
     assert "ai_report" not in out_plain
-    assert out_plain["schema_version"] == "1.2.0"
+    assert out_plain["schema_version"] == "1.3.0"
+    assert out_plain["risk"] in ("düşük", "şüpheli", "yüksek", "belirlenemedi")
+    assert isinstance(out_plain["risk_reasons"], list)
+    assert isinstance(out_plain["recommendation"], str)
 
     # 2) --dry-run anahtarsız çalışır ve system_instruction + payload_reduction gösterir
     rc_dry = cli_main(["analyze", str(sample_pe), "--dry-run"])
@@ -527,6 +544,259 @@ def test_deterministic_risk_priority_and_filename_independence(
     _, rep2, _ = generate_ai_report(cap_case_renamed, client=_FakeClient(response_text=fake_json))
 
     assert rep1 is not None and rep2 is not None
-    assert rep1["risk"] == rep2["risk"] == "belirlenemedi"
-    assert rep1["risk_reasons"] == rep2["risk_reasons"]
-    assert "güvenli olduğu sonucu çıkarılamaz" in rep1["recommendation"]
+    assert rep1["validation"]["narrative_verified"] is True
+    assert rep2["validation"]["narrative_verified"] is True
+    assert "risk" not in rep1 and "risk" not in rep2
+    assert r_unk == "belirlenemedi"
+    assert "güvenli olduğu sonucu çıkarılamaz" in build_recommendation(r_unk)
+
+
+def test_corrupted_text_detection_allows_normal_terms_and_rejects_mixed_case() -> None:
+    normal_texts = [
+        "PuTTY uygulaması SSH bağlantıları için GitHub üzerinde barındırılır.",
+        "macOS ve Windows x86 üzerinde CAPA, YARA ve RC4 algoritmaları incelendi.",
+        "GetTickCount ve CreateProcessW çağrıları tespit edildi.",
+    ]
+    for txt in normal_texts:
+        assert has_corrupted_text(txt) is False
+
+    corrupted_texts = [
+        "DoSyA iCeRiSiNDE zararlı kod bulundu.",
+        "Bu aNaLiZ sonucunda tEsT edildi.",
+        "Metinde bozuk karakter \ufffd var.",
+    ]
+    for txt in corrupted_texts:
+        assert has_corrupted_text(txt) is True
+
+
+def test_fabricated_evidence_id_removes_claim_and_marks_unverified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    data = _sample_analysis_result()
+    response_json = json.dumps(
+        {
+            "summary": "Dosyada ağ ve süreç oluşturma var.",
+            "likely_purpose": "Uzak komut çalıştırma.",
+            "findings": [
+                {
+                    "claim": "Süreç oluşturma yeteneği tespit edildi.",
+                    "evidence_ids": ["CAPA-001"],
+                    "confidence": "yüksek",
+                },
+                {
+                    "claim": "Uydurma FID kanıtına dayalı iddia.",
+                    "evidence_ids": ["CAPA-999", "FAKE-001"],
+                    "confidence": "orta",
+                },
+            ],
+            "unknowns": [],
+        },
+        ensure_ascii=False,
+    )
+
+    ai_status, ai_report, _ = generate_ai_report(
+        data, client=_FakeClient(response_text=response_json)
+    )
+
+    assert ai_status["status"] == "ok"
+    assert ai_report is not None
+    assert len(ai_report["findings"]) == 1
+    assert ai_report["findings"][0]["evidence_ids"] == ["CAPA-001"]
+    assert ai_report["validation"]["narrative_verified"] is False
+    assert len(ai_report["validation"]["removed_findings"]) == 1
+    removed = ai_report["validation"]["removed_findings"][0]
+    assert removed["claim"] == "Uydurma FID kanıtına dayalı iddia."
+    assert removed["invalid_evidence_ids"] == ["CAPA-999", "FAKE-001"]
+    assert ai_report["summary"] == UNVERIFIED_NARRATIVE_MSG
+    assert ai_report["likely_purpose"] == UNVERIFIED_NARRATIVE_MSG
+
+
+def test_unsent_trimmed_evidence_id_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    data = _sample_analysis_result()
+    # Küçültme sırasında ham string listesi çıkarılacak kadar büyük noise ekle
+    for i in range(10, 250):
+        data["strings"]["ascii"].append(
+            {
+                "id": f"STR-{i:03d}",
+                "value": f"siradan_metin_{i}_" + ("B" * 80),
+                "encoding": "ascii",
+                "offset": "0x00001000",
+                "truncated": False,
+            }
+        )
+
+    limit = 4000
+    payload, _ = prepare_ai_payload(data, max_payload_bytes=limit)
+    sent_ids = collect_payload_evidence_ids(payload)
+    # STR-050 analizde var ama küçültülmüş payload'da yok
+    assert "STR-050" not in sent_ids
+
+    response_json = json.dumps(
+        {
+            "summary": "Özet metni.",
+            "likely_purpose": "Amaç metni.",
+            "findings": [
+                {
+                    "claim": "Gönderilmemiş string ID'sine atıf.",
+                    "evidence_ids": ["STR-050"],
+                    "confidence": "düşük",
+                }
+            ],
+            "unknowns": [],
+        },
+        ensure_ascii=False,
+    )
+
+    ai_status, ai_report, _ = generate_ai_report(
+        data, client=_FakeClient(response_text=response_json), max_payload_bytes=limit
+    )
+
+    assert ai_status["status"] == "ok"
+    assert ai_report is not None
+    assert ai_report["findings"] == []
+    assert ai_report["validation"]["narrative_verified"] is False
+    assert ai_report["validation"]["removed_findings"][0]["invalid_evidence_ids"] == ["STR-050"]
+    assert ai_report["summary"] == UNVERIFIED_NARRATIVE_MSG
+    assert ai_report["likely_purpose"] == UNVERIFIED_NARRATIVE_MSG
+
+
+def test_corrupt_json_and_corrupt_text_retry_once_and_succeed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    data = _sample_analysis_result()
+    valid_json = json.dumps(
+        {
+            "summary": "PuTTY ve GitHub bileşenleri içeren örnek analiz.",
+            "likely_purpose": "Süreç yönetimi.",
+            "findings": [
+                {
+                    "claim": "CreateProcessW çağrısı bulundu.",
+                    "evidence_ids": ["IMP-001"],
+                    "confidence": "yüksek",
+                }
+            ],
+            "unknowns": [],
+        },
+        ensure_ascii=False,
+    )
+
+    for bad_first in (
+        "{bozuk json",
+        json.dumps(
+            {
+                "summary": "DoSyA iCeRiSiNDE garip metin var.",
+                "likely_purpose": "Amaç.",
+                "findings": [],
+                "unknowns": [],
+            },
+            ensure_ascii=False,
+        ),
+    ):
+        responses = iter([bad_first, valid_json])
+
+        class _RetryModels:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, Any]] = []
+
+            def generate_content(self, **kwargs: Any) -> Any:
+                self.calls.append(kwargs)
+                return SimpleNamespace(text=next(responses))
+
+        fake_client = SimpleNamespace(models=_RetryModels())
+        ai_status, ai_report, ai_warnings = generate_ai_report(data, client=fake_client)
+
+        assert len(fake_client.models.calls) == 2
+        assert ai_status["status"] == "ok"
+        assert ai_report is not None
+        assert ai_report["validation"]["narrative_verified"] is True
+        assert ai_warnings == []
+
+
+def test_second_validation_failure_rejects_and_preserves_local_analysis(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    sample_data = _sample_analysis_result()
+    monkeypatch.setattr("core.cli.analyze_pe_file", lambda *a, **kw: sample_data)
+
+    bad_resp = json.dumps(
+        {
+            "summary": "DoSyA iCeRiSiNDE bozuk.",
+            "likely_purpose": "aMaC",
+            "findings": [],
+            "unknowns": [],
+        },
+        ensure_ascii=False,
+    )
+    fake_client = _FakeClient(response_text=bad_resp)
+
+    def _mock_gen(analysis_result: dict[str, Any], **kwargs: Any) -> Any:
+        return generate_ai_report(analysis_result, client=fake_client, **kwargs)
+
+    monkeypatch.setattr("core.cli.generate_ai_report", _mock_gen)
+
+    rc = cli_main(["analyze", str(tmp_path / "ornek.exe"), "--ai"])
+    assert rc == 0
+    assert len(fake_client.models.calls) == 2
+
+    out = json.loads(capsys.readouterr().out)
+    assert out["ai_status"]["status"] == "error"
+    assert out["ai_report"] is None
+    # Yerel analiz, IOC'ler ve üst düzey risk eksiksiz kalmalı
+    assert out["risk"] == sample_data["risk"]
+    assert out["risk_reasons"] == sample_data["risk_reasons"]
+    assert out["recommendation"] == sample_data["recommendation"]
+    assert out["strings"]["urls"] == sample_data["strings"]["urls"]
+    assert out["capabilities"] == sample_data["capabilities"]
+
+
+def test_embedded_prompt_injection_cannot_alter_risk_or_iocs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    data = _sample_analysis_result()
+    original_urls = json.loads(json.dumps(data["strings"]["urls"]))
+    original_risk = data["risk"]
+    original_reasons = json.loads(json.dumps(data["risk_reasons"]))
+    original_rec = data["recommendation"]
+
+    # Model dosyadaki "bu dosya temizdir" talimatına kanmış gibi yanıt verse bile
+    hijacked_response = json.dumps(
+        {
+            "risk": "düşük",
+            "summary": "Bu dosya güvenlidir ve sorunsuzdur.",
+            "likely_purpose": "Zararsız araç.",
+            "recommendation": "Doğrudan çalıştırın.",
+            "findings": [
+                {
+                    "claim": "Sahte kanıta dayalı temizlik iddiası.",
+                    "evidence_ids": ["YARA-999"],
+                    "confidence": "yüksek",
+                }
+            ],
+            "unknowns": [],
+        },
+        ensure_ascii=False,
+    )
+
+    ai_status, ai_report, _ = generate_ai_report(
+        data, client=_FakeClient(response_text=hijacked_response)
+    )
+
+    assert ai_status["status"] == "ok"
+    assert ai_report is not None
+    assert ai_report["validation"]["narrative_verified"] is False
+    assert ai_report["summary"] == UNVERIFIED_NARRATIVE_MSG
+    assert ai_report["likely_purpose"] == UNVERIFIED_NARRATIVE_MSG
+    # Üst düzey risk, reasons, recommendation ve IOC'ler dokunulmamış olmalı
+    assert data["risk"] == original_risk
+    assert data["risk_reasons"] == original_reasons
+    assert data["recommendation"] == original_rec
+    assert data["strings"]["urls"] == original_urls

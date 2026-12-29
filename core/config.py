@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-SCHEMA_VERSION = "1.2.0"
+SCHEMA_VERSION = "1.3.0"
 
 # Yapay zeka raporlama ayarları
 DEFAULT_AI_MODEL = os.environ.get("AI_MODEL", "gemini-3.8-flash")
