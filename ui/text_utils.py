@@ -35,3 +35,28 @@ def set_plain_tooltip(widget: QWidget, text: str) -> None:
     # Qt tooltip'leri '<' veya '>' içeren metinleri rich text yorumlayabilir;
     # kaçışlama ile HTML etiketleri ve bağlantılar düz metin olarak kalır.
     widget.setToolTip(html.escape(text, quote=True))
+
+
+def format_empty_tool_message(
+    tool_key: str,
+    tool_info: dict[str, Any] | None,
+    warnings: list[str] | None,
+) -> str:
+    """Boş capa/YARA tabloları için araç durumuna göre Türkçe açıklama döndürür."""
+    status = str((tool_info or {}).get("status") or "skipped").lower()
+    if status == "ok":
+        return "Tarama tamamlandı, eşleşme bulunamadı."
+
+    needle = tool_key.lower()
+    matched_warnings = [
+        str(w).strip() for w in (warnings or []) if needle in str(w).lower()
+    ]
+    if matched_warnings:
+        reason = " ".join(matched_warnings)
+    elif status == "timeout":
+        reason = "Zaman aşımı nedeniyle durduruldu."
+    elif status == "error":
+        reason = "Araç hatası nedeniyle tarama tamamlanamadı."
+    else:
+        reason = "Araç atlandı veya kural bulunamadı."
+    return f"Tarama yapılamadı ({status}): {reason}"

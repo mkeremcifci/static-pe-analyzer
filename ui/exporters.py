@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ui.text_utils import format_empty_tool_message
+
 
 def _esc(value: Any, fallback: str = "-") -> str:
     """Tüm metinleri HTML için güvenli şekilde kaçışlar."""
@@ -55,7 +57,10 @@ def render_html_report(analysis_result: dict[str, Any]) -> str:
             "</tr>\n"
         )
     if not caps_rows:
-        caps_rows = "<tr><td colspan='4'>capa bulgusu yok.</td></tr>"
+        msg = format_empty_tool_message(
+            "capa", tools_info.get("capa"), analysis_result.get("warnings")
+        )
+        caps_rows = f"<tr><td colspan='4'>{_esc(msg)}</td></tr>"
 
     yara_rows = ""
     for ym in analysis_result.get("yara_matches") or []:
@@ -69,7 +74,10 @@ def render_html_report(analysis_result: dict[str, Any]) -> str:
             "</tr>\n"
         )
     if not yara_rows:
-        yara_rows = "<tr><td colspan='4'>YARA eşleşmesi yok.</td></tr>"
+        msg = format_empty_tool_message(
+            "yara", tools_info.get("yara"), analysis_result.get("warnings")
+        )
+        yara_rows = f"<tr><td colspan='4'>{_esc(msg)}</td></tr>"
 
     ioc_sections = ""
     for key, title in (

@@ -450,3 +450,60 @@ def test_rules_resolved_outside_project_cwd(monkeypatch: pytest.MonkeyPatch, tmp
     assert config.DEFAULT_YARA_RULES_DIR.name == "yara"
     assert config.DEFAULT_CAPA_RULES_DIR.is_dir()
     assert config.DEFAULT_YARA_RULES_DIR.is_dir()
+
+
+def test_empty_capa_and_yara_status_messages(qapp: QApplication) -> None:
+    # 1) Her iki araç "ok" ve sonuç yok -> "Tarama tamamlandı, eşleşme bulunamadı."
+    ok_empty = _sample_analysis_result()
+    ok_empty["capabilities"] = []
+    ok_empty["yara_matches"] = []
+    ok_empty["tools"] = {
+        "capa": {"status": "ok", "rules_version": "v9.4.0", "duration_seconds": 1.0},
+        "yara": {"status": "ok", "rules_version": "abc", "duration_seconds": 0.2},
+    }
+
+    window = MainWindow()
+    window._populate_result(ok_empty)
+    assert window.capa_empty_label.text() == "Tarama tamamlandı, eşleşme bulunamadı."
+    assert window.yara_empty_label.text() == "Tarama tamamlandı, eşleşme bulunamadı."
+    assert window.capa_empty_label.isHidden() is False
+    assert window.yara_empty_label.isHidden() is False
+    assert window.capabilities_table.isHidden() is True
+    assert window.yara_table.isHidden() is True
+
+    # 2) Araçlar skipped / error / timeout -> "Tarama yapılamadı" ve nedeni
+    failed_empty = _sample_analysis_result()
+    failed_empty["capabilities"] = []
+    failed_empty["yara_matches"] = []
+    failed_empty["tools"] = {
+        "capa": {"status": "timeout", "rules_version": "v9.4.0", "duration_seconds": 300.0},
+        "yara": {"status": "error", "rules_version": "abc", "duration_seconds": 0.1},
+    }
+    failed_empty["warnings"] = [
+        "capa analizi 300 saniyelik zaman aşımını aştığı için durduruldu.",
+        "YARA taraması sırasında hata oluştu: Alt süreç çıkış kodu 1.",
+    ]
+
+    window._populate_result(failed_empty)
+    assert "Tarama yapılamadı (timeout):" in window.capa_empty_label.text()
+    assert "300 saniyelik zaman aşımı" in window.capa_empty_label.text()
+    assert "Tarama yapılamadı (error):" in window.yara_empty_label.text()
+    assert "Alt süreç çıkış kodu 1" in window.yara_empty_label.text()
+
+    html_out = render_html_report(failed_empty)
+    assert "Tarama yapılamadı (timeout):" in html_out
+    assert "Tarama yapılamadı (error):" in html_out
+
+    # 3) Skipped durumu (her iki araç için)
+    skipped_empty = _sample_analysis_result()
+    skipped_empty["capabilities"] = []
+    skipped_empty["yara_matches"] = []
+    skipped_empty["tools"] = {
+        "capa": {"status": "skipped", "rules_version": None, "duration_seconds": 0.0},
+        "yara": {"status": "skipped", "rules_version": None, "duration_seconds": 0.0},
+    }
+    skipped_empty["warnings"] = []
+    window._populate_result(skipped_empty)
+    assert "Tarama yapılamadı (skipped):" in window.capa_empty_label.text()
+    assert "Tarama yapılamadı (skipped):" in window.yara_empty_label.text()
+    window.close()

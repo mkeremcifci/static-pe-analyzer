@@ -37,7 +37,12 @@ from core.pe_analyzer import analyze_pe_file
 from ui.ai_consent_dialog import AIConsentDialog
 from ui.evidence_panel import EvidencePanel
 from ui.exporters import export_html, export_json
-from ui.text_utils import configure_plain_label, safe_text, set_plain_tooltip
+from ui.text_utils import (
+    configure_plain_label,
+    format_empty_tool_message,
+    safe_text,
+    set_plain_tooltip,
+)
 from ui.worker import AIReportWorker, AnalysisWorker
 
 
@@ -259,11 +264,27 @@ class MainWindow(QMainWindow):
 
         self.capabilities_table = self._make_table(["ID", "Yetenek", "Ad Alanı", "Eşleşme"])
         self.capabilities_table.itemClicked.connect(self._on_table_evidence_clicked)
-        tech_tabs.addTab(self.capabilities_table, "capa Yetenekleri")
+        self.capa_empty_label = configure_plain_label(QLabel(tab), "")
+        self.capa_empty_label.setWordWrap(True)
+        self.capa_empty_label.setVisible(False)
+        capa_page = QWidget(tab)
+        capa_layout = QVBoxLayout(capa_page)
+        capa_layout.setContentsMargins(0, 0, 0, 0)
+        capa_layout.addWidget(self.capa_empty_label)
+        capa_layout.addWidget(self.capabilities_table, 1)
+        tech_tabs.addTab(capa_page, "capa Yetenekleri")
 
         self.yara_table = self._make_table(["ID", "Kural", "Ad Alanı", "Etiketler"])
         self.yara_table.itemClicked.connect(self._on_table_evidence_clicked)
-        tech_tabs.addTab(self.yara_table, "YARA Eşleşmeleri")
+        self.yara_empty_label = configure_plain_label(QLabel(tab), "")
+        self.yara_empty_label.setWordWrap(True)
+        self.yara_empty_label.setVisible(False)
+        yara_page = QWidget(tab)
+        yara_layout = QVBoxLayout(yara_page)
+        yara_layout.setContentsMargins(0, 0, 0, 0)
+        yara_layout.addWidget(self.yara_empty_label)
+        yara_layout.addWidget(self.yara_table, 1)
+        tech_tabs.addTab(yara_page, "YARA Eşleşmeleri")
 
         self.sections_table = self._make_table(
             ["ID", "Bölüm", "Sanal Boyut", "Ham Boyut", "Entropi", "İzinler"]
@@ -563,6 +584,12 @@ class MainWindow(QMainWindow):
         self.ai_summary_edit.clear()
         self.ai_findings_list.clear()
         self.pe_info_edit.clear()
+        self.capa_empty_label.setText("")
+        self.capa_empty_label.setVisible(False)
+        self.capabilities_table.setVisible(True)
+        self.yara_empty_label.setText("")
+        self.yara_empty_label.setVisible(False)
+        self.yara_table.setVisible(True)
         for table in (
             self.capabilities_table,
             self.yara_table,
@@ -694,33 +721,56 @@ class MainWindow(QMainWindow):
                 f"PE bilgisi yok. Hata: {safe_text(err.get('code'))} - {safe_text(err.get('message'))}"
             )
 
+        tools = result.get("tools") or {}
+        warnings = result.get("warnings") or []
+
         caps = result.get("capabilities") or []
         self.capabilities_table.setRowCount(len(caps))
-        for row, cap in enumerate(caps):
-            ev_id = safe_text(cap.get("id"))
-            self._set_row(
-                self.capabilities_table,
-                row,
-                [
+        if caps:
+            self.capa_empty_label.setText("")
+            self.capa_empty_label.setVisible(False)
+            self.capabilities_table.setVisible(True)
+            for row, cap in enumerate(caps):
+                ev_id = safe_text(cap.get("id"))
+                self._set_row(
+                    self.capabilities_table,
+                    row,
+                    [
+                        ev_id,
+                        safe_text(cap.get("name")),
+                        safe_text(cap.get("namespace")),
+                        safe_text(cap.get("matches_count"), "0"),
+                    ],
                     ev_id,
-                    safe_text(cap.get("name")),
-                    safe_text(cap.get("namespace")),
-                    safe_text(cap.get("matches_count"), "0"),
-                ],
-                ev_id,
+                )
+        else:
+            self.capabilities_table.setVisible(False)
+            self.capa_empty_label.setText(
+                format_empty_tool_message("capa", tools.get("capa"), warnings)
             )
+            self.capa_empty_label.setVisible(True)
 
         yaras = result.get("yara_matches") or []
         self.yara_table.setRowCount(len(yaras))
-        for row, ym in enumerate(yaras):
-            ev_id = safe_text(ym.get("id"))
-            tags = ", ".join(str(t) for t in (ym.get("tags") or [])) or "-"
-            self._set_row(
-                self.yara_table,
-                row,
-                [ev_id, safe_text(ym.get("rule")), safe_text(ym.get("namespace")), tags],
-                ev_id,
+        if yaras:
+            self.yara_empty_label.setText("")
+            self.yara_empty_label.setVisible(False)
+            self.yara_table.setVisible(True)
+            for row, ym in enumerate(yaras):
+                ev_id = safe_text(ym.get("id"))
+                tags = ", ".join(str(t) for t in (ym.get("tags") or [])) or "-"
+                self._set_row(
+                    self.yara_table,
+                    row,
+                    [ev_id, safe_text(ym.get("rule")), safe_text(ym.get("namespace")), tags],
+                    ev_id,
+                )
+        else:
+            self.yara_table.setVisible(False)
+            self.yara_empty_label.setText(
+                format_empty_tool_message("yara", tools.get("yara"), warnings)
             )
+            self.yara_empty_label.setVisible(True)
 
         secs = result.get("sections") or []
         self.sections_table.setRowCount(len(secs))
