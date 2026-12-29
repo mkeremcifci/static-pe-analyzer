@@ -357,11 +357,15 @@ def evaluate_risk(analysis_result: dict[str, Any]) -> tuple[str, list[dict[str, 
 
     capabilities = analysis_result.get("capabilities") or []
     sensitive_capa_ids: list[str] = []
+    sensitive_capa_names: list[str] = []
     for cap in capabilities:
-        cap_name = str(cap.get("name") or "").strip().lower()
+        raw_name = str(cap.get("name") or "").strip()
+        cap_name = raw_name.lower()
         if any(pattern in cap_name for pattern in SENSITIVE_CAPA_RULE_NAMES):
             if cap.get("id"):
                 sensitive_capa_ids.append(cap["id"])
+            if raw_name and raw_name not in sensitive_capa_names:
+                sensitive_capa_names.append(raw_name)
 
     reasons: list[dict[str, Any]] = []
 
@@ -401,12 +405,13 @@ def evaluate_risk(analysis_result: dict[str, Any]) -> tuple[str, list[dict[str, 
             }
         )
     if sensitive_capa_ids:
+        matched_names_str = ", ".join(sensitive_capa_names)
         reasons.append(
             {
                 "rule": "SENSITIVE_CAPA_ONLY",
                 "reason": (
-                    "Hassas capa yetenekleri (tuş kaydı/ekran görüntüsü/ters kabuk/enjeksiyon) "
-                    "tespit edildi; bunlar meşru yazılımlarda da görülebildiğinden tek başına zararlılık kanıtı değildir."
+                    f"Hassas capa yetenekleri ({matched_names_str}) tespit edildi; "
+                    "bunlar meşru yazılımlarda da görülebildiğinden tek başına zararlılık kanıtı değildir."
                 ),
                 "evidence_ids": sensitive_capa_ids,
             }

@@ -800,3 +800,21 @@ def test_embedded_prompt_injection_cannot_alter_risk_or_iocs(
     assert data["risk_reasons"] == original_reasons
     assert data["recommendation"] == original_rec
     assert data["strings"]["urls"] == original_urls
+
+
+def test_sensitive_capa_only_reason_lists_only_matched_rule_names() -> None:
+    data = _sample_analysis_result()
+    data["yara_matches"] = []
+    data["capabilities"] = [
+        {"id": "CAPA-012", "name": "capture screenshot", "namespace": "collection/screenshot"}
+    ]
+
+    risk, reasons = evaluate_risk(data)
+    assert risk == "belirlenemedi"
+    assert len(reasons) == 1
+    reason_obj = reasons[0]
+    assert reason_obj["rule"] == "SENSITIVE_CAPA_ONLY"
+    assert reason_obj["evidence_ids"] == ["CAPA-012"]
+    assert "capture screenshot" in reason_obj["reason"]
+    for unmatched in ("tuş kaydı", "ters kabuk", "enjeksiyon", "log keystrokes", "reverse shell"):
+        assert unmatched not in reason_obj["reason"].lower()
