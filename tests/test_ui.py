@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import os
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -462,11 +464,49 @@ def test_risk_reasons_and_findings_lists_enable_word_wrap(qapp: QApplication) ->
 def test_rules_resolved_outside_project_cwd(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from core import config
 
-    monkeypatch.chdir(tmp_path)
-    assert config.DEFAULT_CAPA_RULES_DIR.name == "capa"
-    assert config.DEFAULT_YARA_RULES_DIR.name == "yara"
-    assert config.DEFAULT_CAPA_RULES_DIR.is_dir()
-    assert config.DEFAULT_YARA_RULES_DIR.is_dir()
+    repo_root = Path(__file__).resolve().parent.parent
+    real_config_path = Path(config.__file__).resolve()
+    assert config.PROJECT_ROOT == repo_root
+
+    fake_root = tmp_path / "fake_project"
+    fake_config_path = fake_root / real_config_path.relative_to(repo_root)
+    fake_config_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(real_config_path, fake_config_path)
+
+    fake_capa_dir = fake_root / "rules" / "capa"
+    fake_yara_dir = fake_root / "rules" / "yara"
+    fake_capa_dir.mkdir(parents=True)
+    fake_yara_dir.mkdir(parents=True)
+
+    outside_cwd = tmp_path / "outside_cwd"
+    outside_cwd.mkdir()
+    monkeypatch.chdir(outside_cwd)
+    monkeypatch.delenv("CAPA_RULES_DIR", raising=False)
+    monkeypatch.delenv("CAPA_SIGS_DIR", raising=False)
+    monkeypatch.delenv("YARA_RULES_DIR", raising=False)
+
+    def _load_fake_config() -> Any:
+        spec = importlib.util.spec_from_file_location("_fake_project_config", fake_config_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    loaded_config = _load_fake_config()
+    assert loaded_config.PROJECT_ROOT == fake_root.resolve()
+    assert loaded_config.DEFAULT_CAPA_RULES_DIR.name == "capa"
+    assert loaded_config.DEFAULT_YARA_RULES_DIR.name == "yara"
+    assert loaded_config.DEFAULT_CAPA_RULES_DIR.is_dir()
+    assert loaded_config.DEFAULT_YARA_RULES_DIR.is_dir()
+    assert loaded_config.DEFAULT_CAPA_RULES_DIR == fake_capa_dir.resolve()
+    assert loaded_config.DEFAULT_YARA_RULES_DIR == fake_yara_dir.resolve()
+
+    # Çalışma dizininde başka bir rules/ bulunsa bile proje kökü öncelikli olmalı
+    (outside_cwd / "rules" / "capa").mkdir(parents=True)
+    (outside_cwd / "rules" / "yara").mkdir(parents=True)
+    reloaded_config = _load_fake_config()
+    assert reloaded_config.DEFAULT_CAPA_RULES_DIR == fake_capa_dir.resolve()
+    assert reloaded_config.DEFAULT_YARA_RULES_DIR == fake_yara_dir.resolve()
 
 
 def test_empty_capa_and_yara_status_messages(qapp: QApplication) -> None:
