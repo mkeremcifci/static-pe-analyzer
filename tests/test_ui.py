@@ -559,7 +559,8 @@ def test_html_report_and_ai_payload_include_overlay_resources_and_apphost() -> N
 
     payload, _ = prepare_ai_payload(sample)
     assert payload["pe"]["is_dotnet_apphost"] is True
-    assert payload["pe"]["dotnet_apphost_target"] == "ILSpy.dll"
+    assert payload["pe"]["dotnet_apphost_target"] == "<DOSYA>"
+    assert "ilspy.dll" not in json.dumps(payload, ensure_ascii=False).lower()
     assert payload["pe"]["overlay"]["significant"] is True
     assert payload["pe"]["compressed_resources"]["significant"] is True
     assert any("PE overlay" in w for w in payload["warnings"])

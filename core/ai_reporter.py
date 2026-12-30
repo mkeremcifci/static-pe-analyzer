@@ -105,6 +105,9 @@ class AIReportSchema(BaseModel):
     )
 
 
+_PRESERVED_ID_KEYS = frozenset({"id", "string_id", "evidence_ids"})
+
+
 def mask_username_paths(text: str) -> str:
     """Metin içindeki kullanıcı adı barındıran Windows/macOS/Linux yollarını maskeler."""
     masked = _WIN_USERS_RE.sub(r"\1<USER>", text)
@@ -114,14 +117,53 @@ def mask_username_paths(text: str) -> str:
     return masked
 
 
-def _mask_recursive(value: Any) -> Any:
-    """Veri yapısındaki tüm string değerleri özyinelemeli olarak maskeler."""
+def _build_filename_mask_pattern(analysis_result: dict[str, Any]) -> re.Pattern[str] | None:
+    """Analiz edilen dosyanın tam adı ve apphost hedef adı için büyük/küçük harf duyarsız desen üretir."""
+    names: list[str] = []
+    file_info = analysis_result.get("file")
+    if isinstance(file_info, dict):
+        raw_name = file_info.get("name")
+        if isinstance(raw_name, str) and raw_name:
+            names.append(raw_name)
+            base_name = os.path.basename(raw_name)
+            if base_name and base_name not in names:
+                names.append(base_name)
+
+    pe_info = analysis_result.get("pe")
+    if isinstance(pe_info, dict):
+        apphost_target = pe_info.get("dotnet_apphost_target")
+        if isinstance(apphost_target, str) and apphost_target:
+            if apphost_target not in names:
+                names.append(apphost_target)
+            base_target = os.path.basename(apphost_target)
+            if base_target and base_target not in names:
+                names.append(base_target)
+
+    unique_sorted = sorted({n for n in names if n}, key=len, reverse=True)
+    if not unique_sorted:
+        return None
+    return re.compile("|".join(re.escape(n) for n in unique_sorted), re.IGNORECASE)
+
+
+def _mask_sensitive_text(text: str, name_pattern: re.Pattern[str] | None = None) -> str:
+    """Metindeki kullanıcı yollarını <USER> ve hedef dosya adlarını <DOSYA> ile maskeler."""
+    masked = mask_username_paths(text)
+    if name_pattern is not None:
+        masked = name_pattern.sub(lambda _: "<DOSYA>", masked)
+    return masked
+
+
+def _mask_recursive(value: Any, name_pattern: re.Pattern[str] | None = None) -> Any:
+    """Veri yapısındaki tüm string değerleri (kanıt kimlikleri hariç) özyinelemeli olarak maskeler."""
     if isinstance(value, str):
-        return mask_username_paths(value)
+        return _mask_sensitive_text(value, name_pattern)
     if isinstance(value, list):
-        return [_mask_recursive(item) for item in value]
+        return [_mask_recursive(item, name_pattern) for item in value]
     if isinstance(value, dict):
-        return {k: _mask_recursive(v) for k, v in value.items()}
+        return {
+            k: (v if k in _PRESERVED_ID_KEYS else _mask_recursive(v, name_pattern))
+            for k, v in value.items()
+        }
     return value
 
 
@@ -130,7 +172,11 @@ def _json_byte_size(data: Any) -> int:
     return len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
-def _extract_notable_strings(strings_obj: dict[str, Any], limit: int = MAX_NOTABLE_STRINGS_FOR_AI) -> list[dict[str, Any]]:
+def _extract_notable_strings(
+    strings_obj: dict[str, Any],
+    limit: int = MAX_NOTABLE_STRINGS_FOR_AI,
+    name_pattern: re.Pattern[str] | None = None,
+) -> list[dict[str, Any]]:
     """Komut satırı, PowerShell, cmd, zamanlanmış görev gibi dikkat çekici string'lerden sınırlı örnek seçer."""
     notable: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -146,7 +192,7 @@ def _extract_notable_strings(strings_obj: dict[str, Any], limit: int = MAX_NOTAB
                 notable.append(
                     {
                         "id": item_id,
-                        "value": mask_username_paths(val),
+                        "value": _mask_sensitive_text(val, name_pattern),
                         "encoding": item.get("encoding", bucket),
                     }
                 )
@@ -165,11 +211,15 @@ def prepare_ai_payload(
     Öncelik sırası: IOC, YARA, capa ve import kanıtları korunur; ham string listeleri
     yerine dikkat çekici string örnekleri tutulur. Neyin çıkarıldığı kaydedilir.
     """
-    raw_copy = _mask_recursive(copy.deepcopy(analysis_result))
+    name_pattern = _build_filename_mask_pattern(analysis_result)
+    notable_samples = _extract_notable_strings(
+        analysis_result.get("strings") or {},
+        name_pattern=name_pattern,
+    )
+    raw_copy = _mask_recursive(copy.deepcopy(analysis_result), name_pattern=name_pattern)
     original_bytes = _json_byte_size(raw_copy)
 
     strings_src = raw_copy.get("strings", {})
-    notable_samples = _extract_notable_strings(strings_src)
 
     raw_file = raw_copy.get("file") or {}
     sanitized_file = {k: v for k, v in raw_file.items() if k != "name"}

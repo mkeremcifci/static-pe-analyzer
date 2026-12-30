@@ -835,3 +835,67 @@ def test_sensitive_capa_only_reason_lists_only_matched_rule_names() -> None:
     assert "capture screenshot" in reason_obj["reason"]
     for unmatched in ("tuş kaydı", "ters kabuk", "enjeksiyon", "log keystrokes", "reverse shell"):
         assert unmatched not in reason_obj["reason"].lower()
+
+
+def test_prepare_ai_payload_masks_filename_and_apphost_target_everywhere() -> None:
+    data = _sample_analysis_result()
+    data["file"]["name"] = "GizliMusteriAraci.exe"
+    data["error"] = {
+        "code": "PARTIAL_READ",
+        "message": "Kısmi okuma uyarısı: gizlimusteriaraci.exe ve GizliMusteriAraci.dll",
+    }
+    data["pe"]["is_dotnet_apphost"] = True
+    data["pe"]["dotnet_apphost_target"] = "GizliMusteriAraci.dll"
+    data["warnings"] = [
+        ".NET başlatıcısı (apphost) tespit edildi (hedef: GizliMusteriAraci.dll); "
+        "asıl yönetilen kod hedef dosyada yer aldığından yalnızca sınırlı analiz yapıldı.",
+        r"Dosya yolu: C:\Users\ayse\Desktop\GIZLIMUSTERIARACI.EXE",
+    ]
+    data["strings"]["ascii"][0]["value"] = r"C:\Users\ahmet\Desktop\GizliMusteriAraci.exe"
+    data["strings"]["ascii"][1]["value"] = "powershell -File gizlimusteriaraci.exe"
+    data["strings"]["utf16"][0]["value"] = "OriginalFilename=GIZLIMUSTERIARACI.DLL"
+    data["strings"]["file_paths"][0]["value"] = r"C:\Users\ahmet\Desktop\GizliMusteriAraci.exe"
+    data["yara_matches"][0]["meta"] = {"description": "Hedef GIZLIMUSTERIARACI.EXE eşleşmesi"}
+    data["yara_matches"][0]["strings_matched"][0]["matched_data_preview"] = (
+        "/home/ali/GizliMusteriAraci.dll"
+    )
+
+    payload, _ = prepare_ai_payload(data, max_payload_bytes=60_000)
+    serialized_lower = json.dumps(payload, ensure_ascii=False).lower()
+
+    assert "gizlimusteriaraci.exe" not in serialized_lower
+    assert "gizlimusteriaraci.dll" not in serialized_lower
+
+    assert payload["pe"]["dotnet_apphost_target"] == "<DOSYA>"
+    assert payload["error"]["message"] == "Kısmi okuma uyarısı: <DOSYA> ve <DOSYA>"
+    assert any("hedef: <DOSYA>" in w for w in payload["warnings"])
+    assert any(r"C:\Users\<USER>\Desktop\<DOSYA>" in w for w in payload["warnings"])
+    assert payload["yara_matches"][0]["meta"]["description"] == "Hedef <DOSYA> eşleşmesi"
+    assert (
+        payload["yara_matches"][0]["strings_matched"][0]["matched_data_preview"]
+        == "/home/<USER>/<DOSYA>"
+    )
+    assert payload["strings_raw"]["ascii"][0]["value"] == r"C:\Users\<USER>\Desktop\<DOSYA>"
+    assert payload["strings_raw"]["ascii"][1]["value"] == "powershell -File <DOSYA>"
+    assert payload["strings_raw"]["utf16"][0]["value"] == "OriginalFilename=<DOSYA>"
+    assert payload["notable_strings"][0]["value"] == "powershell -File <DOSYA>"
+    assert payload["iocs"]["file_paths"][0]["value"] == r"C:\Users\<USER>\Desktop\<DOSYA>"
+    assert payload["iocs"]["file_paths"][0]["string_id"] == "STR-001"
+
+    assert collect_payload_evidence_ids(payload) == {
+        "SEC-001",
+        "IMP-001",
+        "STR-001",
+        "STR-002",
+        "STR-003",
+        "STR-004",
+        "IOC-001",
+        "IOC-002",
+        "CAPA-001",
+        "YARA-001",
+    }
+
+    # Yerel analiz sonucu (orijinal sözlük) değişmemiş olmalı
+    assert data["file"]["name"] == "GizliMusteriAraci.exe"
+    assert data["pe"]["dotnet_apphost_target"] == "GizliMusteriAraci.dll"
+    assert "gizlimusteriaraci.exe" in data["error"]["message"]
