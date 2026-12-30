@@ -899,3 +899,147 @@ def test_prepare_ai_payload_masks_filename_and_apphost_target_everywhere() -> No
     assert data["file"]["name"] == "GizliMusteriAraci.exe"
     assert data["pe"]["dotnet_apphost_target"] == "GizliMusteriAraci.dll"
     assert "gizlimusteriaraci.exe" in data["error"]["message"]
+
+
+def test_payload_api_names_and_suffix_variants_accepted_while_corrupted_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    data = _sample_analysis_result()
+    data["imports"] = [
+        {
+            "dll": "KERNEL32.dll",
+            "is_delayed": False,
+            "functions": [
+                {"id": "IMP-001", "name": "VirtualAlloc", "ordinal": None},
+                {"id": "IMP-002", "name": "LoadLibraryExW", "ordinal": None},
+                {"id": "IMP-003", "name": "IsDebuggerPresent", "ordinal": None},
+            ],
+        },
+        {
+            "dll": "ADVAPI32.dll",
+            "is_delayed": False,
+            "functions": [
+                {"id": "IMP-004", "name": "RegOpenKeyExW", "ordinal": None},
+            ],
+        },
+    ]
+    data["exports"] = [
+        {"id": "EXP-001", "name": "ShellExecute", "ordinal": 1, "rva": "0x00001000"}
+    ]
+    data["strings"]["ascii"].append(
+        {
+            "id": "STR-010",
+            "value": "powershell RtlpIsCustomToken",
+            "encoding": "ascii",
+            "offset": "0x00000300",
+            "truncated": False,
+        }
+    )
+
+    valid_resp = json.dumps(
+        {
+            "summary": (
+                "VirtualAllocEx, RegOpenKeyExW, LoadLibraryExW, ShellExecuteExW ve "
+                "IsDebuggerPresent çağrıları incelendi."
+            ),
+            "likely_purpose": "RegOpenKey ve LoadLibrary üzerinden sistem yapılandırması okuma.",
+            "findings": [
+                {
+                    "claim": (
+                        "VirtualAllocExW, ShellExecuteExW, IsDebuggerPresent ve "
+                        "RtlpIsCustomToken izleri saptandı."
+                    ),
+                    "evidence_ids": ["IMP-001", "IMP-002", "IMP-003", "IMP-004", "EXP-001", "STR-010"],
+                    "confidence": "yüksek",
+                }
+            ],
+            "unknowns": ["LoadLibraryExA veya RegOpenKeyA çalışma zamanı parametreleri bilinmiyor."],
+        },
+        ensure_ascii=False,
+    )
+
+    good_client = _FakeClient(response_text=valid_resp)
+    ai_status, ai_report, ai_warnings = generate_ai_report(data, client=good_client)
+
+    assert ai_status["status"] == "ok"
+    assert ai_report is not None
+    assert ai_warnings == []
+    assert len(good_client.models.calls) == 1
+
+    # Payload'da bulunmayan gerçekten bozuk metin yine reddedilmeli
+    corrupted_resp = json.dumps(
+        {
+            "summary": "VirtualAllocEx ile DoSyA iCeRiSiNDE işlem yapıldı.",
+            "likely_purpose": "Amaç.",
+            "findings": [],
+            "unknowns": [],
+        },
+        ensure_ascii=False,
+    )
+    bad_client = _FakeClient(response_text=corrupted_resp)
+    bad_status, bad_report, _ = generate_ai_report(data, client=bad_client)
+    assert bad_status["status"] == "error"
+    assert bad_report is None
+
+
+def test_safe_word_filter_preserves_technical_terms_and_sanitizes_all_report_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    data = _sample_analysis_result()
+    resp_json = json.dumps(
+        {
+            "summary": "Bu dosya güvenlidir; güvenli kabuk (SSH) ve güvenli bir bağlantı kullanır.",
+            "likely_purpose": (
+                "Uygulama güvenli görünmektedir ve güvenli veri aktarımı ile "
+                "güvenli iletişim sağlar."
+            ),
+            "findings": [
+                {
+                    "claim": (
+                        "Program güvenli olup güvenli protokoller, güvenli kanallar, "
+                        "güvenli soket, güvenli silme ve güvenli önyükleme destekler."
+                    ),
+                    "evidence_ids": ["IMP-001"],
+                    "confidence": "orta",
+                }
+            ],
+            "unknowns": [
+                "Yazılım güvenlidir ancak eksik analiz nedeniyle dosyanın güvenli olduğu "
+                "sonucu çıkarılamaz ve güvenli değildir."
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+    ai_status, ai_report, _ = generate_ai_report(
+        data, client=_FakeClient(response_text=resp_json)
+    )
+
+    assert ai_status["status"] == "ok"
+    assert ai_report is not None
+
+    assert "Bu dosya doğrulanmamış" in ai_report["summary"]
+    assert "güvenli kabuk (SSH)" in ai_report["summary"]
+    assert "güvenli bir bağlantı" in ai_report["summary"]
+
+    assert "Uygulama doğrulanmamış görünmektedir" in ai_report["likely_purpose"]
+    assert "güvenli veri aktarımı" in ai_report["likely_purpose"]
+    assert "güvenli iletişim" in ai_report["likely_purpose"]
+
+    claim = ai_report["findings"][0]["claim"]
+    assert "Program doğrulanmamış olup" in claim
+    for preserved in (
+        "güvenli protokoller",
+        "güvenli kanallar",
+        "güvenli soket",
+        "güvenli silme",
+        "güvenli önyükleme",
+    ):
+        assert preserved in claim
+
+    unknown_note = ai_report["unknowns"][0]
+    assert unknown_note.startswith("Yazılım doğrulanmamış ancak")
+    assert "dosyanın güvenli olduğu sonucu çıkarılamaz" in unknown_note
+    assert "güvenli değildir" in unknown_note

@@ -47,8 +47,27 @@ _NOTABLE_STRING_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SAFE_NEGATION_LOOKAHEAD = (
+    r"\s+(?:"
+    r"değ[iİ]l\w*|say[ıI]l(?:a)?maz\w*|den(?:[iİ]l)?emez\w*|kabul\s+ed[iİ]l(?:e)?mez\w*|"
+    r"görül(?:e)?mez\w*|olmad[ıI]ğ\w*|olmayab[iİ]l[iİ]r\w*|olmayab[iİ]leceğ\w*|"
+    r"olduğu\s+(?:söylenemez\w*|ç[ıI]kar[ıI]lamaz\w*|sonucu\s+ç[ıI]kar[ıI]lamaz\w*|"
+    r"anlam[ıI]na\s+gelmez\w*|doğrulanamaz\w*|kan[ıI]tlanamaz\w*|varsay[ıI]lamaz\w*|"
+    r"[iİ]dd[iİ]a\s+ed[iİ]lemez\w*|düşünülmemel[iİ]\w*|kabul\s+ed[iİ]lemez\w*)"
+    r")\b"
+)
+
+_SAFE_TECH_NOUN_LOOKAHEAD = (
+    r"\s+(?:b[iİ]r\s+)?(?:"
+    r"kabu(?:k\w*|ğ\w*)|bağlant[ıI]\w*|[iİ]let[iİ]ş[iİ]m\w*|"
+    r"ver[iİ](?:s[iİ]\w*|ler\w*|y[iİ]|ye|de|den|n[iİ]n|yle|yla)?|"
+    r"aktar[ıI]m\w*|protokol\w*|kanal\w*|soket\w*|"
+    r"s[iİ]lme(?:s[iİ]\w*|y[iİ]|ye|de|den|n[iİ]n|yle)?|önyükleme\w*"
+    r")\b"
+)
+
 _SAFE_WORD_RE = re.compile(
-    r"\bgüvenli(?:dir)?\b(?!\s+(?:değil|sayılmaz|denemez|kabul\s+edilmez|olduğu\s+söylenemez))",
+    rf"\bgüvenl[iİ](?:d[iİ]r\b(?!{_SAFE_NEGATION_LOOKAHEAD})|\b(?!{_SAFE_NEGATION_LOOKAHEAD}|{_SAFE_TECH_NOUN_LOOKAHEAD}))",
     re.IGNORECASE,
 )
 
@@ -574,6 +593,93 @@ def collect_payload_evidence_ids(payload: dict[str, Any]) -> set[str]:
     return ids
 
 
+_API_SUFFIXES = ("ExA", "ExW", "Ex", "A", "W")
+
+
+def _add_word_and_api_variants(target: set[str], text: str) -> None:
+    """Metindeki kelimeleri ve A/W/Ex/ExA/ExW sonekli veya soneksiz hallerini kümeye ekler."""
+    for word in _WORD_LETTERS_RE.findall(text):
+        target.add(word)
+        stems = [word]
+        for sfx in _API_SUFFIXES:
+            if word.endswith(sfx) and len(word) - len(sfx) >= 3:
+                stems.append(word[: -len(sfx)])
+        for stem in stems:
+            target.add(stem)
+            if len(stem) >= 3:
+                for sfx in _API_SUFFIXES:
+                    target.add(f"{stem}{sfx}")
+
+
+def collect_payload_allowed_words(payload: dict[str, Any]) -> set[str]:
+    """Modele gönderilen payload'daki import, export, capa, YARA ve string kelimelerini toplar."""
+    allowed: set[str] = set()
+
+    for imp in payload.get("imports") or []:
+        if not isinstance(imp, dict):
+            continue
+        if isinstance(imp.get("dll"), str):
+            _add_word_and_api_variants(allowed, imp["dll"])
+        for func in imp.get("functions") or []:
+            if isinstance(func, dict) and isinstance(func.get("name"), str):
+                _add_word_and_api_variants(allowed, func["name"])
+
+    for exp in payload.get("exports") or []:
+        if isinstance(exp, dict) and isinstance(exp.get("name"), str):
+            _add_word_and_api_variants(allowed, exp["name"])
+
+    for cap in payload.get("capabilities") or []:
+        if not isinstance(cap, dict):
+            continue
+        for field in ("name", "namespace"):
+            if isinstance(cap.get(field), str):
+                _add_word_and_api_variants(allowed, cap[field])
+        for list_field in ("mbc", "attack"):
+            for entry in cap.get(list_field) or []:
+                if isinstance(entry, str):
+                    _add_word_and_api_variants(allowed, entry)
+
+    for ym in payload.get("yara_matches") or []:
+        if not isinstance(ym, dict):
+            continue
+        for field in ("rule", "namespace"):
+            if isinstance(ym.get(field), str):
+                _add_word_and_api_variants(allowed, ym[field])
+        for tag in ym.get("tags") or []:
+            if isinstance(tag, str):
+                _add_word_and_api_variants(allowed, tag)
+        meta = ym.get("meta")
+        if isinstance(meta, dict):
+            for mval in meta.values():
+                if isinstance(mval, str):
+                    _add_word_and_api_variants(allowed, mval)
+        for sm in ym.get("strings_matched") or []:
+            if isinstance(sm, dict):
+                for sfield in ("identifier", "matched_data_preview"):
+                    if isinstance(sm.get(sfield), str):
+                        _add_word_and_api_variants(allowed, sm[sfield])
+
+    for item in payload.get("notable_strings") or []:
+        if isinstance(item, dict) and isinstance(item.get("value"), str):
+            _add_word_and_api_variants(allowed, item["value"])
+
+    strings_raw = payload.get("strings_raw")
+    if isinstance(strings_raw, dict):
+        for bucket in ("ascii", "utf16"):
+            for item in strings_raw.get(bucket) or []:
+                if isinstance(item, dict) and isinstance(item.get("value"), str):
+                    _add_word_and_api_variants(allowed, item["value"])
+
+    iocs = payload.get("iocs")
+    if isinstance(iocs, dict):
+        for bucket in ("urls", "ips", "registry_paths", "file_paths"):
+            for item in iocs.get(bucket) or []:
+                if isinstance(item, dict) and isinstance(item.get("value"), str):
+                    _add_word_and_api_variants(allowed, item["value"])
+
+    return allowed
+
+
 def _is_corrupted_word(word: str) -> bool:
     """Tek bir kelimede düzensiz büyük-küçük harf zikzağı olup olmadığını kontrol eder."""
     if len(word) < 3 or word.isupper() or word.islower():
@@ -591,14 +697,27 @@ def _is_corrupted_word(word: str) -> bool:
     return transitions >= 4 or zigzag_count >= 2
 
 
-def has_corrupted_text(text: str) -> bool:
+def has_corrupted_text(
+    text: str,
+    *,
+    allowed_words: set[str] | frozenset[str] | None = None,
+) -> bool:
     """Metinde kontrol karakteri veya bozuk karışık büyük-küçük harf yazımı olup olmadığını döndürür."""
     if _CONTROL_CHAR_RE.search(text):
         return True
-    return any(_is_corrupted_word(word) for word in _WORD_LETTERS_RE.findall(text))
+    for word in _WORD_LETTERS_RE.findall(text):
+        if allowed_words and word in allowed_words:
+            continue
+        if _is_corrupted_word(word):
+            return True
+    return False
 
 
-def _validate_ai_response(raw_text: str | None) -> tuple[dict[str, Any] | None, str | None]:
+def _validate_ai_response(
+    raw_text: str | None,
+    *,
+    allowed_words: set[str] | frozenset[str] | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
     """Ham model yanıtını şema, boş alan ve bozuk metin yönünden doğrular."""
     if not raw_text or not raw_text.strip():
         return None, "Yapay zeka boş yanıt döndürdü."
@@ -622,7 +741,7 @@ def _validate_ai_response(raw_text: str | None) -> tuple[dict[str, Any] | None, 
             return None, "Yapay zeka yanıtındaki belirsizlik notu boş."
         texts_to_check.append(note)
 
-    if any(has_corrupted_text(txt) for txt in texts_to_check):
+    if any(has_corrupted_text(txt, allowed_words=allowed_words) for txt in texts_to_check):
         return None, "Yapay zeka yanıtı bozuk veya karışık büyük-küçük harfli metin içeriyor."
 
     return parsed, None
@@ -656,7 +775,7 @@ def _enforce_report_rules(
         if kept_ids:
             verified_findings.append(
                 {
-                    "claim": item["claim"],
+                    "claim": _SAFE_WORD_RE.sub("doğrulanmamış", item["claim"]),
                     "evidence_ids": kept_ids,
                     "confidence": item["confidence"],
                 }
@@ -698,7 +817,10 @@ def _enforce_report_rules(
     pe = analysis_result.get("pe") or {}
     packing = pe.get("packing_suspicion") or {}
 
-    unknowns = list(report.get("unknowns") or [])
+    unknowns = [
+        _SAFE_WORD_RE.sub("doğrulanmamış", u) if isinstance(u, str) else u
+        for u in (report.get("unknowns") or [])
+    ]
 
     if capa_status != "ok" and yara_status != "ok":
         note = "capa ve YARA taramalarının ikisi de tamamlanamadı."
@@ -855,6 +977,7 @@ def generate_ai_report(
     risk, risk_reasons = evaluate_risk(analysis_result)
     payload, _ = prepare_ai_payload(analysis_result, max_payload_bytes=max_payload_bytes)
     valid_evidence_ids = collect_payload_evidence_ids(payload)
+    allowed_words = collect_payload_allowed_words(payload)
 
     base_content = (
         "Sistem tarafından sabit kurallarla belirlenen risk değerlendirmesi:\n"
@@ -913,7 +1036,9 @@ def generate_ai_report(
             )
 
         raw_text = getattr(response, "text", None)
-        parsed, validation_err = _validate_ai_response(raw_text)
+        parsed, validation_err = _validate_ai_response(
+            raw_text, allowed_words=allowed_words
+        )
         if parsed is not None:
             enforced = _enforce_report_rules(parsed, analysis_result, valid_evidence_ids)
             return (
